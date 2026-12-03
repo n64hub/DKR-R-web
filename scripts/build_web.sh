@@ -74,7 +74,8 @@ step "Patches"
 # (apply.cmake --since), so a later web change reaches the page by itself; one that meets DKR-R's lines stops the
 # build, the file left with conflict markers: then merge it into patches/web/<name>.patch by hand and move
 # web_merged_from to the commit merged from.
-#   rt64: game_frame.cpp and workload_queue.cpp take both; shader_library.cpp, rt64_raster_params.h, RasterPS.hlsl and
+#   rt64: game_frame.cpp, workload_queue.cpp and rt64_state.cpp take both (DKR-R's replay capture skips no frame and
+#   copies no RDRAM over the target it captures); shader_library.cpp, rt64_raster_params.h, RasterPS.hlsl and
 #   TextureSampler.hlsli keep DKR-R's settings (mip LOD bias, generated mipmaps) on the CPU side, which the page's
 #   shaders don't read: the page has neither (no launcher to set them, and generated mipmaps stay off on WebGPU).
 #   N64ModernRuntime: DKR-R's runtime is from before upstream's deprecated mods, which the web patch's context has, so
@@ -93,9 +94,10 @@ step "Patches"
 #   are saved) has nothing to patch.
 #   That patch is staged at configure time over this file (runtime-recomp/cmake/PerformancePatches.cmake), so it has to
 #   find DKR-R's lines here.
-web_merged_from=394a5748c0d91b25c5d9bc3adfee583015e3b965 # its PR 722
-rt64_shared="src/hle/rt64_game_frame.cpp src/hle/rt64_workload_queue.cpp src/render/rt64_shader_library.cpp
-src/shaders/RasterPS.hlsl src/shaders/TextureSampler.hlsli src/shared/rt64_raster_params.h"
+web_merged_from=7c76f4c66203f1a1193a032aaac78023d0545b0d # its v0.291.0
+rt64_shared="src/hle/rt64_game_frame.cpp src/hle/rt64_state.cpp src/hle/rt64_workload_queue.cpp
+src/render/rt64_shader_library.cpp src/shaders/RasterPS.hlsl src/shaders/TextureSampler.hlsli
+src/shared/rt64_raster_params.h"
 web_patches="rt64 extern/rt64 $(echo $rt64_shared)
 plume extern/rt64/src/contrib/plume
 hlslpp extern/rt64/src/contrib/hlslpp

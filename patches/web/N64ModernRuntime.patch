@@ -470,10 +470,20 @@ index ff40212..ef7427c 100644
      hook_slots.clear();
      processed_hook_slots.clear();
 diff --git a/librecomp/src/recomp.cpp b/librecomp/src/recomp.cpp
-index fc40fc3..782ab32 100644
+index fc40fc3..19f9ff9 100644
 --- a/librecomp/src/recomp.cpp
 +++ b/librecomp/src/recomp.cpp
-@@ -32,6 +32,13 @@
+@@ -24,6 +24,9 @@
+ #include "librecomp/addresses.hpp"
+ #include "librecomp/mods.hpp"
+ #include "recompiler/live_recompiler.h"
++#ifdef RECOMP_ROM_ARCHIVES
++#include "rom_archive.hpp"
++#endif
+ 
+ #ifdef _WIN32
+ #    define WIN32_LEAN_AND_MEAN
+@@ -32,6 +35,13 @@
  #    include <sys/mman.h>
  #endif
  
@@ -487,7 +497,7 @@ index fc40fc3..782ab32 100644
  #if defined(_WIN32)
  #define PATHFMT "%ls"
  #else
-@@ -84,7 +91,9 @@ bool recomp::register_game(const recomp::GameEntry& entry) {
+@@ -84,7 +94,9 @@ bool recomp::register_game(const recomp::GameEntry& entry) {
  }
  
  void recomp::mods::initialize_mods() {
@@ -497,7 +507,7 @@ index fc40fc3..782ab32 100644
      std::filesystem::create_directories(config_path / mods_directory);
      std::filesystem::create_directories(config_path / mod_config_directory);
      mod_context->set_mods_config_path(config_path / "mods.json");
-@@ -96,6 +105,11 @@ void recomp::mods::register_embedded_mod(const std::string &mod_id, std::span<co
+@@ -96,6 +108,11 @@ void recomp::mods::register_embedded_mod(const std::string &mod_id, std::span<co
      mod_context->register_embedded_mod(mod_id, mod_bytes);
  }
  
@@ -509,7 +519,7 @@ index fc40fc3..782ab32 100644
  void recomp::mods::scan_mods() {
      std::vector<recomp::mods::ModOpenErrorDetails> mod_open_errors;
      {
-@@ -158,6 +172,29 @@ bool check_hash(const std::vector<uint8_t>& rom_data, uint64_t expected_hash) {
+@@ -158,6 +175,29 @@ bool check_hash(const std::vector<uint8_t>& rom_data, uint64_t expected_hash) {
  static std::vector<uint8_t> read_file(const std::filesystem::path& path) {
      std::vector<uint8_t> ret;
  
@@ -539,7 +549,7 @@ index fc40fc3..782ab32 100644
      std::ifstream file{ path, std::ios::binary};
  
      if (file.good()) {
-@@ -169,9 +206,31 @@ static std::vector<uint8_t> read_file(const std::filesystem::path& path) {
+@@ -169,9 +209,31 @@ static std::vector<uint8_t> read_file(const std::filesystem::path& path) {
      }
  
      return ret;
@@ -571,7 +581,7 @@ index fc40fc3..782ab32 100644
      std::ofstream out_file{ path, std::ios::binary };
  
      if (!out_file.good()) {
-@@ -181,6 +240,7 @@ bool write_file(const std::filesystem::path& path, const std::vector<uint8_t>& d
+@@ -181,6 +243,7 @@ bool write_file(const std::filesystem::path& path, const std::vector<uint8_t>& d
      out_file.write(reinterpret_cast<const char*>(data.data()), data.size());
  
      return true;
@@ -579,7 +589,21 @@ index fc40fc3..782ab32 100644
  }
  
  bool check_stored_rom(const recomp::GameEntry& game_entry) {
-@@ -431,13 +491,9 @@ extern "C" void cop0_status_write(recomp_context* ctx, gpr value) {
+@@ -353,6 +416,13 @@ recomp::RomValidationError recomp::select_rom(const std::filesystem::path& rom_p
+         return recomp::RomValidationError::OtherError;
+     }
+ 
++#ifdef RECOMP_ROM_ARCHIVES
++    // An archive: the ROM inside it (rom_archive_select.cpp).
++    if (std::optional<recomp::RomValidationError> archive_result = recomp::select_rom_in_archive(rom_path, game_id)) {
++        return *archive_result;
++    }
++#endif
++
+     const recomp::GameEntry& game_entry = find_it->second;
+ 
+     std::vector<uint8_t> rom_data = read_file(rom_path);
+@@ -431,13 +501,9 @@ extern "C" void cop0_status_write(recomp_context* ctx, gpr value) {
          changed &= ~(uint32_t)StatusReg::FR;
      }
  
@@ -596,7 +620,33 @@ index fc40fc3..782ab32 100644
      // Update the status register in the context
      ctx->status_reg = new_sr;
  }
-@@ -647,6 +703,16 @@ bool wait_for_game_started(uint8_t* rdram, recomp_context* context) {
+@@ -483,6 +549,25 @@ void run_thread_function(uint8_t* rdram, uint64_t addr, uint64_t sp, uint64_t ar
+     }
+ }
+ 
++uint8_t recomp::get_controller_pak_ports() {
++    if (!current_game.has_value()) {
++        return 0;
++    }
++    auto find_it = game_roms.find(current_game.value());
++    return find_it == game_roms.end() ? 0 : find_it->second.controller_pak_ports;
++}
++
++int recomp::get_controller_pak_banks(int port) {
++    if (!current_game.has_value()) {
++        return 1;
++    }
++    auto find_it = game_roms.find(current_game.value());
++    if (find_it == game_roms.end() || find_it->second.controller_pak_banks == nullptr) {
++        return 1;
++    }
++    return find_it->second.controller_pak_banks(port);
++}
++
+ void init(uint8_t* rdram, recomp_context* ctx, gpr entrypoint) {
+     // Initialize the overlays
+     recomp::overlays::init_overlays();
+@@ -647,6 +732,16 @@ bool wait_for_game_started(uint8_t* rdram, recomp_context* context) {
              {
                  if (!recomp::load_stored_rom(current_game.value())) {
                      ultramodern::error_handling::message_box("Error opening stored ROM! Please restart this program.");
@@ -613,7 +663,7 @@ index fc40fc3..782ab32 100644
                  }
  
                  auto find_it = game_roms.find(current_game.value());
-@@ -693,6 +759,16 @@ bool wait_for_game_started(uint8_t* rdram, recomp_context* context) {
+@@ -693,6 +788,16 @@ bool wait_for_game_started(uint8_t* rdram, recomp_context* context) {
                  save_type = game_entry.save_type;
                  ultramodern::init_saving(rdram);
  
@@ -630,7 +680,7 @@ index fc40fc3..782ab32 100644
                  try {
                      game_entry.entrypoint(rdram, context);
                  } catch (ultramodern::thread_terminated& terminated) {
-@@ -782,12 +858,13 @@ void recomp::start(const recomp::Configuration& cfg) {
+@@ -782,12 +887,13 @@ void recomp::start(const recomp::Configuration& cfg) {
      uint8_t* rdram;
      bool alloc_failed;
  #ifdef _WIN32
@@ -671,7 +721,7 @@ index ae0f44f..97d8e7e 100644
  }
  
 diff --git a/ultramodern/src/events.cpp b/ultramodern/src/events.cpp
-index 38140b3..f8856b7 100644
+index 38140b3..1143bdd 100644
 --- a/ultramodern/src/events.cpp
 +++ b/ultramodern/src/events.cpp
 @@ -39,7 +39,11 @@ struct ScreenUpdateAction {
@@ -721,7 +771,7 @@ index 38140b3..f8856b7 100644
      moodycamel::BlockingConcurrentQueue<OSTask*> sp_task_queue{};
      moodycamel::ConcurrentQueue<OSThread*> deleted_threads{};
  } events_context{};
-@@ -175,6 +197,182 @@ uint64_t total_vis = 0;
+@@ -175,6 +197,195 @@ uint64_t total_vis = 0;
  
  
  extern std::atomic_bool exited;
@@ -872,6 +922,18 @@ index 38140b3..f8856b7 100644
 +// list the renderer was still reading pointed at what the map's load had put there since: a function pointer read
 +// 0x00010001 and the page trapped, or it trapped in malloc, or it stopped drawing. Held, the game sees the stall as a
 +// console would never show it, one long VI.
++// A stall is two VIs, not six: a page whose every list took about 100 ms left the game six VIs behind each one. In
++// Firefox, its tab hidden on a busy host, Paper Mario's lists took 50-230 ms each (its render to RAM's readbacks waiting
++// on the page's thread), the game stepped its logic three times behind each, and as its intro story handed over to the
++// attract demo it freed what the list in hand pointed at: it trapped in its heap allocator, the free list corrupt, or
++// stopped drawing for good, 4-6 s after the hide in 3 plays of 3. Held after two VIs, as a console's RDP is done with a
++// list a VI or two after it starts, it came through and went on into the demo.
++// Nor once the renderer has told the game the list in hand is done (renderer::rdp_done): it reads nothing more of RDRAM
++// for it, and what is left is its own work, the wait for a busy GPU included. Held there, the game's clock stopped for
++// nothing, and its sound with it, which nothing makes up afterwards: Rush 2049's page in Firefox, uncapped and its tab
++// hidden, held its VIs 91-105 times a play (9.5-11.9 s in all) and its sound ran 238,000-253,000 frames short, most of
++// it through a 5 s wait for a section's prebuilt shaders as its attract race starts; lifted at the RDP's done, it held 4
++// times (only before its sound starts) and lost none.
 +// Both sides touch only lines a game fork's own patches to this file leave alone (DKR-R-web's rewrite the VI messages'
 +// block and the graphics thread's actions).
 +namespace {
@@ -880,8 +942,9 @@ index 38140b3..f8856b7 100644
 +    // in Firefox (each worker's own performance.timeOrigin), so only the VI thread's own clock times it.
 +    std::atomic<uint32_t> renderer_loop_turns{ 0 };
 +
-+    // Six VIs: a list or screen update takes a few ms, and on a phone 10-90 ms at the first list of a new screen.
-+    constexpr std::chrono::milliseconds renderer_stall_limit{ 100 };
++    // Two VIs: a list or screen update takes a few ms. The VI thread looks once a VI, so a game gets two or three VIs of
++    // an action before the hold. Over a timed wait's tick in Firefox (15.6 ms), so an idle thread isn't taken for one.
++    constexpr std::chrono::milliseconds renderer_stall_limit{ 30 };
 +
 +    // Whether the graphics thread has made no turn for renderer_stall_limit, as the VI thread (its only caller) has seen.
 +    // None before its loop's first turn.
@@ -890,7 +953,7 @@ index 38140b3..f8856b7 100644
 +        static std::chrono::steady_clock::time_point seen_time{};
 +        const uint32_t turns = renderer_loop_turns.load();
 +        const auto now = std::chrono::steady_clock::now();
-+        if ((turns == 0) || (turns != seen_turns)) {
++        if ((turns == 0) || (turns != seen_turns) || ultramodern::renderer::rdp_done_pending()) {
 +            seen_turns = turns;
 +            seen_time = now;
 +            return false;
@@ -904,7 +967,7 @@ index 38140b3..f8856b7 100644
  extern moodycamel::LightweightSemaphore graphics_shutdown_ready;
  
  void set_dummy_vi(bool odd);
-@@ -205,10 +403,31 @@ void vi_thread_func() {
+@@ -205,10 +416,31 @@ void vi_thread_func() {
              // printf("Skipping the next VI wait\n");
              next = std::chrono::high_resolution_clock::now();
          }
@@ -936,7 +999,7 @@ index 38140b3..f8856b7 100644
          if (new_total_vis > total_vis + 1) {
              //printf("Skipped % " PRId64 " frames in VI interupt thread!\n", new_total_vis - total_vis - 1);
          }
-@@ -223,6 +442,13 @@ void vi_thread_func() {
+@@ -223,6 +455,13 @@ void vi_thread_func() {
              authored_vi_retrace_count = 0;
          }
  
@@ -950,7 +1013,7 @@ index 38140b3..f8856b7 100644
          // Queue a screen update for the graphics thread with the current VI register state.
          // Doing this before the VI update is equivalent to updating the screen after the previous frame's scanout finished.
          // A 30 Hz renderer does not need an unbounded queue of identical 60 Hz
-@@ -234,6 +460,7 @@ void vi_thread_func() {
+@@ -234,6 +473,7 @@ void vi_thread_func() {
  
          // Update VI registers and swap VI modes.
          events_context.vi.update_vi();
@@ -958,7 +1021,7 @@ index 38140b3..f8856b7 100644
  
          // If the game has started, handle sending VI and AI events.
          if (ultramodern::is_game_started()) {
-@@ -282,6 +509,13 @@ void vi_thread_func() {
+@@ -282,6 +522,13 @@ void vi_thread_func() {
  }
  
  void sp_complete() {
@@ -972,7 +1035,7 @@ index 38140b3..f8856b7 100644
      PTR(OSMesgQueue) mq;
      OSMesg msg;
      {
-@@ -296,6 +530,11 @@ void sp_complete() {
+@@ -296,6 +543,11 @@ void sp_complete() {
  }
  
  void dp_complete() {
@@ -984,7 +1047,7 @@ index 38140b3..f8856b7 100644
      uint8_t* rdram = events_context.rdram;
      std::lock_guard lock{ events_context.message_mutex };
      ultramodern::enqueue_external_message_src(events_context.dp.mq, events_context.dp.msg, false, ultramodern::EventMessageSource::Dp);
-@@ -356,6 +595,15 @@ void ultramodern::trigger_config_action() {
+@@ -356,6 +608,15 @@ void ultramodern::trigger_config_action() {
      events_context.action_queue.enqueue(UpdateConfigAction{});
  }
  
@@ -1000,7 +1063,7 @@ index 38140b3..f8856b7 100644
  std::atomic<ultramodern::renderer::SetupResult> renderer_setup_result = ultramodern::renderer::SetupResult::Success;
  std::atomic<ultramodern::renderer::GraphicsApi> renderer_chosen_api = ultramodern::renderer::GraphicsApi::Auto;
  
-@@ -390,6 +638,9 @@ void gfx_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_re
+@@ -390,6 +651,9 @@ void gfx_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_re
      while (!exited) {
          // Try to pull an action from the queue
          Action action;
@@ -1010,7 +1073,7 @@ index 38140b3..f8856b7 100644
          if (events_context.action_queue.wait_dequeue_timed(action, 1ms)) {
              // Determine the action type and act on it
              if (const auto* task_action = std::get_if<SpTaskAction>(&action)) {
-@@ -434,6 +685,10 @@ void gfx_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_re
+@@ -434,6 +698,10 @@ void gfx_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_re
                      old_config = new_config;
                  }
              }
