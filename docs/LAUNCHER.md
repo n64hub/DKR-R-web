@@ -17,9 +17,10 @@ in both modes, including Textures and its legacy ROM installation notice.
 **Ready to race** is centred within its part of the Play card. The save summary
 has a small three-light indicator: green for Vanilla, amber for Modded and blue
 for Online. The label says **Using** for the running game and **Next** before
-launch. Ordinary offline mods still use your shared personal Adventure; the
-amber label says so. Online and isolated development progress use their own
-saves, and the preview follows the running save owner.
+launch. **Session Mods** selects Vanilla Adventure when off and Modded
+Adventure when on. Each has separate progress and its own Cloud Saves slot.
+Online and development progress use separate saves. The preview follows the
+running save while you play.
 
 Use **Sidebar navigation**, just above the divider and Restart button, to
 choose **LB / RB** or **D-pad**. In D-pad mode, Up and Down change sidebar pages
@@ -28,11 +29,19 @@ stick scrolls that page. The stick mapping stays the same in LB / RB mode,
 which also lets the D-pad navigate the page. The D-pad cannot move both the
 sidebar and page at once. The choice is saved and works in the launcher and
 in-game overlay. Scrolling targets the active dialog when one is open.
-The left stick stays in the main panel; it cannot select the sidebar navigation
-switch. Change that switch with the pointer.
+The left stick stays in the main panel. To change the sidebar navigation
+setting with a controller, use the active sidebar buttons to highlight the
+switch, then press A/Cross. While a dialog is open, the D-pad and left stick
+both navigate the dialog.
 
-Pick your ROM and start from **Play**. Desktop portable mode selects a separate
-data location on the next launch; it does not move your existing profile.
+On a new profile, answer the crash reporting prompt to reach **Play**.
+**Browse for ROM** opens a controller-friendly browser with folder history and
+common locations. Choose a supported ROM to put focus on **Start Game**.
+During a race, Back/View opens the overlay.
+On **Play**, press and release A/Cross on **Return to the race** to resume.
+See [ROM setup](ROM_SETUP.md) for the browser controls.
+
+Desktop portable mode selects a separate data location on the next launch; it does not move your existing profile.
 The **Language** dropdown beneath Portable mode changes the launcher and
 in-game overlay immediately. **Automatic** follows the system's preferred UI
 language, with English fallback. The choice is stored with the current profile;
@@ -113,7 +122,7 @@ has Export, Capture and My Dumps tabs; switching
 tabs does not cancel an active job. See [Textures](TEXTURE_PACKS.md).
 CRT filters are in **Graphics > HUD & effects**.
 
-**Play > Achievements** shows 94 local goals, filters, pinned goals,
+**Play > Achievements** opens the Badge Gallery with 94 local goals, filters, pinned goals,
 notification settings and progress import/export. It needs no account.
 See [Achievements](ACHIEVEMENTS.md).
 
@@ -127,16 +136,25 @@ updates and the support summary above the credits. Support actions can open or
 export logs/crash information; review private paths and lobby details before
 sharing. Extra Save Location/Connection Details/Reflection Details disclosures
 have been removed. Detailed instructions live in the repository docs instead.
+### Speedrunning
+
+Choose **Speedrunning & Leaderboards** in the Play bar. Top Players opens first.
+Getting Started includes the tour, scoring explanation and your account stats. **Runs** contains Run,
+Replays, My Submitted Runs and Options. Moderators and admins also see Review
+Runs. See [Speedrunning](SPEEDRUNNING.md).
+
 ## Page layout and movement
 
 Play keeps the ROM controls on the left and the offline launch options on the
-right of the same card. Smaller windows stack them inside the card. Start Game
-stays in a compact footer while the settings and Spotlight scroll above it.
-The footer reaches both panel edges and the button is narrower and centred.
-It receives initial focus when a ROM is ready without trapping controller focus.
+right of the same card. Smaller windows stack them inside the card. Play can
+check the selected graphics backend and show launch errors.
+The pinned footer has **Start Casual Gameplay** and **Speedrunning &
+Leaderboards**. Casual Gameplay receives initial focus when a ROM is ready.
+Sign in with Discord on Play, choose **Stay logged in**, and see your account
+name, avatar and Discord ID above the launch options.
 The scrollbar appears only when needed, against the right edge. The scroll area
 uses the parent panel's background rather than an extra opaque layer.
-Play shows Community Spotlight above this card.
+Play shows Community Spotlight above this card after a ROM is ready.
 Play and Installed Mods also show the Mod Library's
 featured mods, with artwork, creator credits and a link to the mod's details.
 

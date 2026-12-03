@@ -1260,6 +1260,7 @@ if(DKR_RUNTIME_BUILD_GENERATED OR DKR_RUNTIME_BUILD_RT64)
     endif()
     set(DKR_GAME_SOURCES
         src/game/runtime_code_mods.cpp
+        src/game/time_trial/session.cpp
         src/game/audio_equalizer.cpp
         # The policy's asset hooks call into these with or without RT64; the
         # table logic itself is DKRCustomTracksCore, via DKRLegacyModLaunch.
@@ -1366,6 +1367,7 @@ if(DKR_RUNTIME_BUILD_GENERATED OR DKR_RUNTIME_BUILD_RT64)
             src/game/generated/racing_banana_font.c
             src/game/generated/selawik_font.c
             src/game/rt64_renderer.cpp
+            src/game/graphics_launch.cpp
             src/game/runtime_crt_overlay.cpp
             src/game/runtime_rice_texture_import.cpp
             src/game/runtime_texture_packs.cpp
@@ -1375,9 +1377,32 @@ if(DKR_RUNTIME_BUILD_GENERATED OR DKR_RUNTIME_BUILD_RT64)
         )
     endif()
     if(ANDROID)
-        list(APPEND DKR_GAME_SOURCES src/android/android_platform.cpp src/android/mobile_ui.cpp)
+        list(
+            APPEND DKR_GAME_SOURCES
+            src/android/android_platform.cpp
+            src/android/android_store_http.cpp
+            src/android/mobile_ui.cpp
+        )
+    elseif(IOS)
+        list(APPEND DKR_GAME_SOURCES src/ios/apple_store_http.mm)
+        set_source_files_properties(src/ios/apple_store_http.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     endif()
     add_library(DKRPortGameCore OBJECT ${DKR_GAME_SOURCES})
+    if(ANDROID OR IOS)
+        target_compile_definitions(DKRPortGameCore PRIVATE DKR_MOBILE_STORE_HTTP)
+    endif()
+    if(TARGET file_to_c)
+        set(preview_source "${CMAKE_CURRENT_LIST_DIR}/assets/speedrunning/AncientLake.jpg")
+        set(preview_blob "${CMAKE_CURRENT_BINARY_DIR}/generated/speedrunning_hud_preview")
+        add_custom_command(
+            OUTPUT "${preview_blob}.c" "${preview_blob}.h"
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/generated"
+            COMMAND file_to_c "${preview_source}" SpeedrunningHudPreview "${preview_blob}.c" "${preview_blob}.h"
+            DEPENDS "${preview_source}" file_to_c
+            VERBATIM
+        )
+        target_sources(DKRPortGameCore PRIVATE "${preview_blob}.c")
+    endif()
     dkr_guest_symbols(DKRPortGameCore)
     if(NOT DKR_RUNTIME_BUILD_GENERATED)
         # host-full-nogen compiles the shipped configuration, which always has
@@ -2014,8 +2039,10 @@ if(DKR_RUNTIME_BUILD_GENERATED)
     target_link_libraries(DKRPortGameCore PRIVATE DKRCameraPresentation)
     if(WIN32)
         target_link_libraries(DKRPortGameCore PRIVATE winhttp crypt32 bcrypt)
-    elseif(NOT ANDROID AND NOT IOS AND NOT EMSCRIPTEN)
-        # macOS uses the system libcurl; Android, iOS and a page have no store backend.
+    elseif(IOS)
+        target_link_libraries(DKRPortGameCore PRIVATE "-framework Foundation")
+    elseif(NOT ANDROID AND NOT EMSCRIPTEN)
+        # A page has no store backend (mod_store.cpp).
         find_package(CURL REQUIRED)
         target_link_libraries(DKRPortGameCore PRIVATE CURL::libcurl)
     endif()
@@ -2947,6 +2974,15 @@ if(BUILD_TESTING)
     target_link_libraries(DKRNetplayAdverseNetworkTests PRIVATE DKRNetplayCore)
     add_test(NAME DKRNetplayAdverseNetwork COMMAND DKRNetplayAdverseNetworkTests)
 
+    add_executable(DKRRomBrowserTests tests/rom_browser_tests.cpp)
+    target_include_directories(DKRRomBrowserTests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/src/game")
+    if(MSVC)
+        target_compile_options(DKRRomBrowserTests PRIVATE /UNDEBUG)
+    else()
+        target_compile_options(DKRRomBrowserTests PRIVATE -UNDEBUG)
+    endif()
+    add_test(NAME DKRRomBrowser COMMAND DKRRomBrowserTests)
+
     add_executable(
         DKRRomRevisionTests
         tests/rom_revision_tests.cpp
@@ -3296,6 +3332,8 @@ if(BUILD_TESTING)
     target_include_directories(DKRSaveStorageTests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/src/game")
     add_test(NAME DKRSaveStorage COMMAND DKRSaveStorageTests)
 
+    add_executable(DKRAdventureReplayRulesTests tests/adventure_replay_rules_tests.cpp)
+    add_test(NAME DKRAdventureReplayRules COMMAND DKRAdventureReplayRulesTests)
     add_executable(DKRSaveCodecTests tests/dkr_save_codec_tests.cpp src/game/dkr_save_codec.cpp)
     target_include_directories(DKRSaveCodecTests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/src/game")
     add_test(NAME DKRSaveCodec COMMAND DKRSaveCodecTests)
@@ -3681,6 +3719,10 @@ if(BUILD_TESTING)
             PASS_REGULAR_EXPRESSION "REGRESSION FAILURE: FIRST POST-LOAD RELEASE WAS DISCARDED"
             FAIL_REGULAR_EXPRESSION "regression checks passed"
     )
+    # The synthetic multi-peer runs perform much more work under CPU emulation.
+    if(CMAKE_CROSSCOMPILING AND CMAKE_CROSSCOMPILING_EMULATOR)
+        set_tests_properties(DKRRaceReleaseChecks DKRRaceReleaseBeforeChecks PROPERTIES TIMEOUT 240)
+    endif()
 
     add_executable(DKRSpectatorAdmissionTests tests/spectator_admission_tests.cpp)
     # Negative control: the same fixture compiles the production resident music

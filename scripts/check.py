@@ -14,6 +14,7 @@ TESTS = ROOT / "runtime-recomp/tests"
 # Every runtime-recomp/tests/*_tests.py runs in the tooling suite unless it is
 # listed here with the reason. Keep this list short: it is the visible diff.
 TOOLING_TESTS_SKIP = {
+    "finish_ghost_rematch_tests.py": "runs three races with an installed runtime and a private ROM",
     "finish_presentation_pipeline_tests.py": "needs generated v77/v80 sources and both ELFs",
     "hud_pipeline_tests.py": "needs generated v77/v80 sources, both ELFs and the baseline source ZIP",
     "hud_reference_source_tests.py": "needs a read-only Golden Balloon checkout",
@@ -35,9 +36,6 @@ TOOLING_TESTS = tuple(
         if path.name not in TOOLING_TESTS_SKIP and path.name not in HOST_TOOL_TESTS
     )
 )
-# The scripts' own unit tests (scripts/tests/test_*.py) run in tooling too:
-# they need Python only, and nothing else in CI runs most of them.
-SCRIPT_TESTS = tuple(sorted(path.name for path in (ROOT / "scripts/tests").glob("test_*.py")))
 # pinned_bytes_tests.py stays in tooling for its unit tests; its real pre-commit
 # run (which installs hook environments) is gated on this variable, which
 # host-tools sets when it runs the file again.
@@ -105,7 +103,7 @@ def main(argv=None) -> int:
         ],
         "tooling": [
             *([sys.executable, f"runtime-recomp/tests/{test}"] for test in TOOLING_TESTS),
-            *([sys.executable, f"scripts/tests/{test}"] for test in SCRIPT_TESTS),
+            [sys.executable, "-m", "unittest", "discover", "-s", "scripts/tests"],
             [sys.executable, REPLAY_PROBE_TEST],
         ],
         "host-tools": [

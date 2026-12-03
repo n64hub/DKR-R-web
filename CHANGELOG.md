@@ -1,5 +1,120 @@
 # DKR-R changelog
 
+## 1.0.17 — 2026-11-28
+
+- Add Casual Gameplay and Speedrunning launch actions side by side, plus Discord sign-in and a persistent session option.
+- Add the Speedrunning guide, guided tour, scoring explanation and personal standings. Show eligible PB and posting actions in Last Run immediately.
+- Add Full Game Replay Theatre controls and input display. Start either replay type after a short buffer and prepare frames as needed for seeking.
+- Recover from an online checkpoint crash, report graphics launch failures in the Launcher and fix Direct3D sprite seams.
+- Fix Linux AppImage update restarts and make Quiver-managed installations update through Quiver.
+- Accept ranked submissions from compatible ports. Restore verification compatibility for older All Trophy Races recordings.
+- Add the community homepage, news moderation and search, expanded profiles, mobile navigation and optional push notifications.
+- Add public MP4 downloads, video queue progress and ETA, and improve the website online count on mobile.
+- Expand tooling tests and static analysis coverage.
+
+See the [release notes](docs/releases/1.0.17/RELEASE-NOTES.txt) for details.
+
+## 1.0.17 playtest 7 — 2026-11-28
+
+- Watch Full Game runs with the Replay Theatre controls, controller input viewer and split markers.
+- Start single-track and Full Game replays after a short buffer. Seek ahead as frames become available or back to cached frames.
+- Allow ranked submissions from compatible macOS, iOS, Android and Linux ARM64 ports.
+
+## 1.0.17 playtest 6 — 2026-11-27
+
+- Sign in with Discord from the Play tab and choose whether to stay logged in.
+- See your Discord picture, display name and ID next to the launch settings.
+
+## 1.0.17 playtest 5 — 2026-11-27
+
+- Fix the Linux AppImage restart during an in-app update.
+- Direct Quiver-managed installations to the update in Quiver Launcher.
+- Include the release tag in Linux asset names so Quiver replaces older AppImages.
+
+## 1.0.17 playtest 4 — 2026-11-27
+
+- Offer the Speedrunning tour from the first-visit welcome.
+- Add Discord sign-in and personal leaderboard stats to Getting Started.
+- Move the points explanation into Getting Started.
+
+## 1.0.17 playtest 3 — 2026-11-27
+
+- Add a getting-started guide and a guided tour to Speedrunning.
+- Refresh Last Run after a recording finishes so the personal-best badge and posting action appear when eligible.
+
+## 1.0.17 playtest 2 — 2026-11-27
+
+- Put Start Casual Gameplay and Speedrunning & Leaderboards together in the pinned Play bar.
+
+## 1.0.17 playtest 1 — 2026-11-26
+
+- Recover safely from invalid racer checkpoint distances during online races.
+- Check graphics compatibility on Play and keep the Launcher available when graphics startup fails.
+
+## 1.0.16
+
+- Add Speedrunning, ranked verification, replay theatre, prepared ghosts,
+  automatic splits, overall standings, record history, review and hosted videos.
+- Add public lobbies and portal activity. Improve direct inputs, host handover,
+  spectator recovery and rollback presentation.
+- Add independent Cloud Saves, the save indicator and a redesigned Save Manager.
+- Add Badge Gallery, compact Play settings and Speedrunning loading transitions.
+- Integrate contributor work on custom levels, checkpoint capacity, controllers,
+  water, road wheels, relay, build tooling and tests.
+- Allow rollback self-tests to race a Track Lab course and report the number
+  of checkpoints loaded.
+- See the [release notes](docs/releases/1.0.16/RELEASE-NOTES.txt) for details.
+
+## 1.0.16 playtest 5 — 2026-11-25
+
+- Browse Achievements in the Badge Gallery with search, filters and individual
+  badge details.
+- Use the standard launcher tabs in Save Manager. Progress shows every editing
+  tool, including the Max Out actions. Files groups transfer and recovery tools.
+
+## 1.0.16 playtest 4 — 2026-11-25
+
+- Put Adventure slots beside the editor in Save Manager for both Vanilla and
+  Modded saves. Keep Progress, Unlocks, Records and Files in a single workspace.
+- Keep Apply Changes and Discard Changes visible while the editor scrolls.
+  Vanilla and Modded saves keep separate drafts, backups and Cloud Saves slots.
+
+## 1.0.16 playtest 3 — 2026-11-24
+
+- Give Speedrunning Options its own tab under Runs. Arrange related settings
+  across the available width and show HUD changes over an Ancient Lake
+  gameplay screenshot.
+- Enable Cloud Saves for signed-in players. The Play tab can turn sync on or
+  off beside the active save. Select the cloud icon to sync and check its status.
+- Use the cloud save when devices diverge and keep the replaced copy in local
+  save history. A device can upload progress made from the current cloud save.
+- Refresh Cloud Saves before a new Online lobby chooses its save. Sync again
+  when returning to the launcher, including hosted progress in an open lobby.
+- Show a brief Saving Progress indicator after a game save. Send changes to
+  cloud-synced saves in the background once the local write succeeds.
+- Give Session Mods its own Adventure save and sync it separately from Vanilla.
+  Existing Adventure progress stays in the Vanilla save.
+
+## 1.0.16 playtest 1 — 2026-11-17
+
+- Bring our online work onto the latest contributor code. Keep the upstream
+  source layout, cross-platform compatibility checks, relay support, shutdown
+  fixes, settings work and Track Lab improvements.
+- Send racers' inputs directly to one another when that route is available.
+  Keep the host route for recovery. Spectators stay outside the racing input
+  path, including in a full lobby with four racers and eight spectators.
+- Show a suggested host from measured connections. Let the host offer ownership
+  to another member without closing the lobby. The new host must accept, and
+  every member must finish the transfer before the next game starts. Controller
+  seats and the original online save owner stay the same.
+- Keep usable pictures during ordinary rollback corrections and measure input
+  lateness against forward progress. Auto delay also takes replay cost into
+  account, to avoid repeatedly removing the delay that a slower machine needs.
+- Mark window-matched resolution as recommended. Keep explicit rendering
+  preferences and the existing launcher layout.
+- Keep the Linux Wayland fallback and package closure checks. Fix Windows test
+  portability for long cache paths, separate temporary drives and path separators.
+
 ## 1.0.15 — 2026-11-08
 
 - Replace the added Player Select footer with native colourful names for selected

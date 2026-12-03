@@ -1,41 +1,46 @@
 const char* SessionModsCaption(bool enabled) {
     return enabled ? "Session mods: ON" : "Session mods: OFF";
 }
-float SessionModsWidth() {
-    return std::max(PaddockImportButtonWidth(SessionModsCaption(true)),
-                    PaddockImportButtonWidth(SessionModsCaption(false)));
-}
-float PlayToolsHeight(float width) {
-    return PaddockImportButtonWidth("Achievements") + SessionModsWidth() + PaddockImportButtonWidth("Save Manager") +
-                       32.F <=
-                   width
-               ? 56.F
-               : 192.F;
-}
-void DrawPlayTools(float width) {
-    const float achievements = PaddockImportButtonWidth("Achievements");
-    const float saves = PaddockImportButtonWidth("Save Manager");
-    const bool row = PlayToolsHeight(width) == 56.F;
+constexpr float kPlayToolHeight = 40.F, kPlayToolGap = 8.F;
+void DrawPlayTools(float width, bool live) {
+    constexpr const char* leaderboard_label = "Leaderboards###play-leaderboards";
+    const int count = live ? 4 : 3;
+    const std::array widths{PaddockImportButtonWidth("Achievements", true),
+                            std::max(PaddockImportButtonWidth(SessionModsCaption(true), true),
+                                     PaddockImportButtonWidth(SessionModsCaption(false), true)),
+                            PaddockImportButtonWidth("Save Manager", true),
+                            live ? PaddockImportButtonWidth(leaderboard_label, true) : 0.F};
+    const float widest = *std::max_element(widths.begin(), widths.end());
+    const float full = widths[0] + widths[1] + widths[2] + widths[3] + float(count - 1) * kPlayToolGap;
+    const int columns = width >= full ? count : width >= 2.F * widest + kPlayToolGap ? 2 : 1;
+    const int rows = (count + columns - 1) / columns;
+    const float fallback_width = std::min(widest, width);
+    const float row_width =
+        columns == count ? full : float(columns) * fallback_width + float(columns - 1) * kPlayToolGap;
     const auto at = ImGui::GetCursorScreenPos();
-    if (PaddockImportButton("Achievements###play-achievements", row ? achievements : width, false, false, 1))
+    const float left = at.x + (width - row_width) * .5F;
+    float next = left;
+    const auto draw = [&](int i, float natural_width, const char* label, int icon) {
+        const float button_width = columns == count ? natural_width : fallback_width;
+        const int row_buttons = std::min(columns, count - (i / columns) * columns);
+        const float indent = float(columns - row_buttons) * (fallback_width + kPlayToolGap) * .5F;
+        const float x = columns == count ? next : left + indent + float(i % columns) * (fallback_width + kPlayToolGap);
+        next += button_width + kPlayToolGap;
+        ImGui::SetCursorScreenPos({x, at.y + float(i / columns) * (kPlayToolHeight + kPlayToolGap)});
+        return PaddockImportButton(label, button_width, false, false, icon, true);
+    };
+    if (draw(0, widths[0], "Achievements###play-achievements", 1))
         g_page_navigation_request = kPageAchievements;
-    ImGui::SetCursorScreenPos(
-        row ? ImVec2{at.x + achievements + (width - achievements - saves - SessionModsWidth()) * .5F, at.y}
-            : ImVec2{at.x, at.y + 68.F});
+    if (live && draw(1, widths[3], leaderboard_label, 4))
+        g_page_navigation_request = dkr::library_ui::LeaderboardsPage;
     const bool enabled = dkr::session_content::next_enabled.load();
     const auto caption = std::string(SessionModsCaption(enabled)) + "###play-session-mods";
-    if (PaddockImportButton(caption.c_str(), row ? SessionModsWidth() : width, false, false, 3)) {
+    if (draw(count - 2, widths[1], caption.c_str(), 3)) {
         dkr::session_content::next_enabled = !enabled;
         SaveSettings();
     }
-    ImGui::SetCursorScreenPos(row ? ImVec2{at.x + width - saves, at.y} : ImVec2{at.x, at.y + 136.F});
-    if (PaddockImportButton("Save Manager###play-saves", row ? saves : width, false, false, 2))
+    if (draw(count - 1, widths[2], "Save Manager###play-saves", 2))
         g_page_navigation_request = kPageSaveManager;
     ImGui::SetCursorScreenPos(at);
-    ImGui::Dummy({width, PlayToolsHeight(width)});
-}
-void DrawPlayToolBack(float) {
-    if (PaddockTextLink("Back to Play"))
-        g_page_navigation_request = kPagePlay;
-    PaddockGap(16.F);
+    ImGui::Dummy({width, float(rows) * kPlayToolHeight + float(rows - 1) * kPlayToolGap});
 }

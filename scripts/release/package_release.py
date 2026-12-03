@@ -31,7 +31,7 @@ from typing import Any
 import zipfile
 
 sys.dont_write_bytecode = True
-from release_common import ROOT, WATER_LICENSE, contracts, release_docs, sha, version  # noqa: E402
+from release_common import ROOT, WATER_LICENSE, contracts, linux_appimage, release_docs, sha, version  # noqa: E402
 
 DENIED = frozenset(
     (
@@ -66,7 +66,9 @@ FEATURES = (
 FIXTURES = (b"DKR_REPLAY_CAPTURE_FILE", b"DKR_UPDATE_TEST_VERIFIER", b"DKR_WATER_TEST_MAP")
 # A pre-release label linked into a release binary: 1.0.7+beta.10,
 # 1.0.10-vehicle-playtest.3 and the like.
-PRERELEASE = re.compile(r"\d+\.\d+\.\d+(?:\+beta\.\d+|-[a-z]+-playtest\.)")
+PRERELEASE = re.compile(
+    r"\d+\.\d+\.\d+(?:\+beta\.\d+|-(?:beta\.\d+(?:-playtest\.\d+(?:-fix\.\d+)?)?|(?:[a-z]+-)?playtest\.\d+))"
+)
 
 
 class Package:
@@ -90,13 +92,13 @@ def tree(source: Path, target: Path) -> None:
     shutil.copytree(source, target, symlinks=True)
 
 
-def prerelease_label(data: bytes) -> str | None:
+def prerelease_label(data: bytes, allowed: str | None = None) -> str | None:
     """A pre-release label in the binary, as narrow or UTF-16LE text."""
     views = (data.decode("latin-1"), data.decode("utf-16-le", "ignore"), data[1:].decode("utf-16-le", "ignore"))
     for text in views:
-        label = PRERELEASE.search(text)
-        if label:
-            return label[0]
+        for label in PRERELEASE.finditer(text):
+            if label[0] != allowed:
+                return label[0]
     return None
 
 
@@ -116,7 +118,7 @@ def image(path: Path, machine: str, release: bool = False) -> bytes:
         v = version()
         if v.encode() not in data and v.encode("utf-16le") not in data:
             raise ValueError("Release version missing: " + str(path))
-        label = prerelease_label(data)
+        label = prerelease_label(data, v if re.fullmatch(r"\d+\.\d+\.\d+-playtest\.[1-9]\d*", v) else None)
         if label:
             raise ValueError(f"Pre-release label linked into {path.name}: {label}")
     return data
@@ -273,7 +275,9 @@ def linux(a: argparse.Namespace) -> Package:
     # The isolated Linux picker carries libstdc++/libgcc, with their exception.
     copy(Path("/usr/share/doc/libstdc++6/copyright"), docs / "licenses/GCC-RUNTIME-COPYRIGHT.txt")
     copy(Path("/usr/share/common-licenses/GPL-3"), docs / "licenses/GCC-GPL-3.txt")
-    for name in ("AppRun", "dkr-r.png", ".DirIcon"):
+    copy(ROOT / "packaging/linux/AppRun", root / "AppRun")
+    (root / "AppRun").chmod(0o755)
+    for name in ("dkr-r.png", ".DirIcon"):
         path = a.template / name
         if path.is_symlink():
             (root / name).symlink_to(path.readlink())
@@ -314,7 +318,7 @@ def linux(a: argparse.Namespace) -> Package:
     squash = a.output / (root.stem + ".squashfs")
     options = ["-noappend", "-comp", "zstd", "-processors", "3", "-no-progress", "-root-owned"]
     run(["mksquashfs", str(root), str(squash), *options])
-    artifact = a.output / f"DKR-R-{v}-Linux-{a.arch}.AppImage"
+    artifact = a.output / linux_appimage(a.arch, v)
     with artifact.open("xb") as out, squash.open("rb") as payload:
         out.write(original[: offsets[0]])
         shutil.copyfileobj(payload, out)
@@ -379,7 +383,7 @@ def main(argv: list[str] | None = None) -> int:
         receipt = {
             "schema": 2,
             "version": version(),
-            "label": f"v{version()} Release Build",
+            "label": f"v{version()} {'Playtest Build' if '-playtest.' in version() else 'Release Build'}",
             "platform": a.platform,
             "arch": a.arch,
             "rollback_build_ids": package.ids,

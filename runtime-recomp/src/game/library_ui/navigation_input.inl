@@ -15,7 +15,7 @@ struct LibraryNavContext {
     std::array<bool, 4> focus_directions{};
     ImGuiWindow* content = nullptr;
     ImGuiWindow* scroll_content = nullptr;
-    ImGuiID pinned_action = 0;
+    std::array<ImGuiID, 2> pinned_actions{};
 };
 std::array<LibraryNavContext, 2> g_library_navigation;
 bool LibraryNavigationActive(const LibraryNavContext& state) {
@@ -23,12 +23,13 @@ bool LibraryNavigationActive(const LibraryNavContext& state) {
 }
 void LibraryNavigationEnterBody(LibraryNavContext& state) {
     auto& context = *state.context;
-    // The pinned action sits outside the scrolling child. Flattened ImGui
+    // The pinned actions sit outside the scrolling child. Flattened ImGui
     // navigation only scores visible child items, so an empty/clipped slice
     // can otherwise strand focus on that action. Restore the child's last
     // selection (or initialise its first control) on an explicit Up request.
     if (!LibraryNavigationActive(state) || LibraryContentInputCaptured() || context.OpenPopupStack.Size ||
-        context.ActiveId || !state.pinned_action || context.NavId != state.pinned_action ||
+        context.ActiveId || !context.NavId ||
+        (context.NavId != state.pinned_actions[0] && context.NavId != state.pinned_actions[1]) ||
         context.NavWindow != state.content || !state.scroll_content || !context.NavMoveSubmitted ||
         context.NavMoveDir != ImGuiDir_Up)
         return;
@@ -94,6 +95,22 @@ void LibraryNavigationHook(ImGuiContext* context, ImGuiContextHook* hook) {
         LibraryNavigationScroll(state);
         return;
     }
+    // These surfaces have no menu bar. Left unowned, a lone Alt tap makes
+    // ImGui toggle its menu layer, which focuses the root window and drops
+    // the content's nav selection.
+    const ImGuiID owner = ImHashStr("library-navigation");
+    ImGui::SetKeyOwner(ImGuiMod_Alt, owner);
+    // With nothing to cancel, ImGui's own cancel leaves the flattened content
+    // and clears its selection. Keep focus where it is instead. Dialogs, active
+    // widgets and children entered on purpose still get their cancel.
+    const ImGuiWindow* nav = context->NavWindow;
+    const bool entered_child =
+        nav && (nav->Flags & ImGuiWindowFlags_ChildWindow) != 0 && (nav->Flags & ImGuiWindowFlags_NavFlattened) == 0;
+    if (!context->ActiveId && !context->OpenPopupStack.Size && context->NavLayer == ImGuiNavLayer_Main &&
+        !entered_child) {
+        ImGui::SetKeyOwner(ImGuiKey_GamepadFaceRight, owner);
+        ImGui::SetKeyOwner(ImGuiKey_Escape, owner);
+    }
     const int connected =
         PlayLaunchLayoutCheck() ? 1 : dkr::library_ui::navigation_connected.load(std::memory_order_relaxed);
     if (connected > 0)
@@ -115,13 +132,16 @@ void LibraryNavigationHook(ImGuiContext* context, ImGuiContextHook* hook) {
     for (unsigned k = 0; k < keys.size(); ++k)
         state.physical[k] = (physical & (1U << k)) != 0;
     const bool dpad = mode == dkr::library_ui::SidebarInput::Dpad;
+    // A dialog owns both directional inputs. Sidebar preference only applies
+    // while the sidebar is available.
+    const bool dpad_in_content = !dpad || context->OpenPopupStack.Size != 0;
     const bool route_sticks = !LibraryContentInputCaptured();
     const auto consumed = [&](ImGuiKey key) {
         if (route_sticks && key >= ImGuiKey_GamepadLStickLeft && key <= ImGuiKey_GamepadLStickDown)
             return true;
         if (key >= ImGuiKey_GamepadDpadLeft && key <= ImGuiKey_GamepadDpadDown)
             return route_sticks || dpad;
-        if (key == ImGuiKey_GamepadFaceDown && state.selection >= 11)
+        if (key == ImGuiKey_GamepadFaceDown && state.selection >= 11 && !context->OpenPopupStack.Size)
             return true;
         return !dpad && (key == ImGuiKey_GamepadL1 || key == ImGuiKey_GamepadR1);
     };
@@ -158,7 +178,8 @@ void LibraryNavigationHook(ImGuiContext* context, ImGuiContextHook* hook) {
         for (unsigned k = 0; k < sticks.size(); ++k) {
             context->IO.AddKeyAnalogEvent(sticks[k], false, 0.F);
             state.focus_directions[k] = state.stick_armed && magnitude[k] > (state.focus_directions[k] ? .3F : .5F);
-            const bool button = !dpad && (state.physical[physical_index[k]] || (edges & (1U << physical_index[k]))) &&
+            const bool button = dpad_in_content &&
+                                (state.physical[physical_index[k]] || (edges & (1U << physical_index[k]))) &&
                                 LibraryNavigationActive(state);
             context->IO.AddKeyAnalogEvent(directions[k], button || state.focus_directions[k],
                                           button ? 1.F : magnitude[k]);
@@ -215,7 +236,7 @@ void LibraryNavigationContentWindow() {
         if (state.context == ImGui::GetCurrentContext()) {
             state.content = ImGui::GetCurrentWindow();
             state.scroll_content = nullptr;
-            state.pinned_action = 0;
+            state.pinned_actions = {};
         }
 }
 void LibraryNavigationScrollWindow(ImGuiWindow* window) {
@@ -223,10 +244,10 @@ void LibraryNavigationScrollWindow(ImGuiWindow* window) {
         if (state.context == ImGui::GetCurrentContext())
             state.scroll_content = window;
 }
-void LibraryNavigationPinnedAction(ImGuiID id) {
+void LibraryNavigationPinnedAction(ImGuiID id, bool secondary = false) {
     for (auto& state : g_library_navigation)
         if (state.context == ImGui::GetCurrentContext())
-            state.pinned_action = id;
+            state.pinned_actions[secondary] = id;
 }
 int LibraryTakeSidebarStep(bool live) {
     return std::exchange(g_library_navigation[live ? 1 : 0].pending, 0);

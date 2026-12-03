@@ -1,6 +1,7 @@
 #include "library_ui/policy.hpp"
 #include "library_ui/presentation.hpp"
 #include "library_ui/control_layout.hpp"
+#include "library_ui/finish_review.hpp"
 #include "library_ui/automatic_start.hpp"
 #include "library_ui/handoff.hpp"
 #include <cassert>
@@ -9,6 +10,43 @@
 
 int main() {
     using namespace dkr::library_ui;
+    LocalReplay finish;
+    finish.file = "last.dkrreplay";
+    finish.race_key = "ancient-lake:car:9:80";
+    finish.can_ghost = true;
+    finish.time = 4900;
+    finish.lap_times = {1694, 1604, 1602};
+    std::vector<LocalReplay> recordings{finish};
+    assert(!previous_best(finish, recordings));
+    auto best = finish;
+    best.file = "best.dkrreplay";
+    best.time = 4889;
+    best.lap_times = {1702, 1579, 1608};
+    recordings.push_back(best);
+    auto other = best;
+    other.time = 4800;
+    other.file = "other.dkrreplay";
+    other.race_key = "ancient-lake:car:9:77";
+    recordings.push_back(other);
+    other.race_key = finish.race_key;
+    other.lap_times.pop_back();
+    recordings.push_back(other);
+    assert(previous_best(finish, recordings)->file == best.file);
+    const auto loss = largest_lap_loss(finish.lap_times, best.lap_times);
+    assert(loss.lap == 2 && loss.ticks == 25);
+    assert(!largest_lap_loss(best.lap_times, best.lap_times).lap);
+    assert(!largest_lap_loss(finish.lap_times, other.lap_times).lap);
+    assert(can_post_replay_attempt(true, false, false));
+    assert(can_post_replay_attempt(true, true, true));
+    assert(!can_post_replay_attempt(true, true, false));
+    assert(!can_post_replay_attempt(false, false, false));
+    assert(!can_post_replay_attempt(false, true, true));
+    assert(can_purge_replay(false, true, false, false));
+    assert(!can_purge_replay(true, true, false, false));
+    assert(!can_purge_replay(false, false, false, false));
+    assert(!can_purge_replay(true, false, true, false));
+    assert(!can_purge_replay(true, false, false, true));
+    assert(can_purge_replay(true, false, true, true));
     assert(initial_sync(true, true, false, false, 0));
     assert(initial_sync(true, true, true, true, 91));
     assert(!initial_sync(true, true, true, false, 92)); // A later scene must not rearm the intro.
@@ -129,7 +167,11 @@ int main() {
     assert(pages.size() == PageCount);
     for (int page = 0; page < PageCount + 3; ++page)
         assert(pages.contains(page) == (page != 8 && page != 4 && page != 9));
-    assert(sidebar_parent(4) == 0 && sidebar_parent(9) == 0);
+    assert(sidebar_parent(4) == 0 && sidebar_parent(9) == 0 && sidebar_parent(LeaderboardsPage) == 0);
+    assert(!pages.contains(LeaderboardsPage));
+    assert(is_content_page(LeaderboardsPage) && is_content_page(4) && is_content_page(9));
+    assert(!is_content_page(-1) && !is_content_page(PageCount) && !is_content_page(PageCount + 1) &&
+           !is_content_page(PageCount + 2));
     for (int page : SidebarOrder)
         assert(sidebar_parent(page) == page);
     assert(ModsSections.size() == 5);
@@ -203,6 +245,7 @@ int main() {
     const std::filesystem::path root = "profile";
     assert(running_save_scope(root, {}, true) == SaveScope::Unresolved);
     assert(running_save_scope(root, root / "saves/dkr.us.v77.bin", false) == SaveScope::Vanilla);
+    assert(running_save_scope(root, root / "saves/modded/dkr.us.v77.bin", false) == SaveScope::Modded);
     assert(running_save_scope(root, root / "saves/mods/abc/dkr.us.v77.bin", false) == SaveScope::Modded);
     assert(running_save_scope(root, root / "saves/online/host/dkr.us.v77.bin", true) == SaveScope::Online);
     FeaturedRotation hero;
