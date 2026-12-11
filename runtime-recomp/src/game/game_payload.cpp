@@ -10,9 +10,6 @@
 
 namespace dkr::runtime {
 
-const GamePayload& payload_v77();
-const GamePayload& payload_v80();
-
 namespace {
 
 std::atomic<const GamePayload*> g_active_payload{nullptr};
@@ -26,6 +23,10 @@ const GamePayload* payload_for(rom::Revision revision) {
 #if DKR_RUNTIME_HAS_V80
     case rom::Revision::UsV80:
         return &payload_v80();
+#endif
+#if defined(DKR_HAS_REGIONAL_PAYLOADS)
+    case rom::Revision::JpnV79:
+        return &payload_jpn_v79();
 #endif
     default:
         return nullptr;

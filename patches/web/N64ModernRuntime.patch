@@ -721,10 +721,9 @@ index ae0f44f..97d8e7e 100644
  }
  
 diff --git a/ultramodern/src/events.cpp b/ultramodern/src/events.cpp
-index 38140b3..1143bdd 100644
 --- a/ultramodern/src/events.cpp
 +++ b/ultramodern/src/events.cpp
-@@ -39,7 +39,11 @@ struct ScreenUpdateAction {
+@@ -44,7 +44,11 @@ struct ScreenUpdateAction {
  struct UpdateConfigAction {
  };
  
@@ -737,7 +736,7 @@ index 38140b3..1143bdd 100644
  
  struct ViState {
      const OSViMode* mode;
-@@ -54,6 +58,24 @@ struct ViState {
+@@ -59,6 +63,24 @@ struct ViState {
  #define VI_STATE_BLACK 0x20
  #define VI_STATE_REPEATLINE 0x40
  
@@ -762,7 +761,7 @@ index 38140b3..1143bdd 100644
  static struct {
      struct {
          std::thread thread;
-@@ -132,7 +154,7 @@ static struct {
+@@ -137,7 +159,7 @@ static struct {
      // The same message queue may be used for multiple events, so share a mutex for all of them
      std::mutex message_mutex;
      uint8_t* rdram;
@@ -771,7 +770,7 @@ index 38140b3..1143bdd 100644
      moodycamel::BlockingConcurrentQueue<OSTask*> sp_task_queue{};
      moodycamel::ConcurrentQueue<OSThread*> deleted_threads{};
  } events_context{};
-@@ -175,6 +197,195 @@ uint64_t total_vis = 0;
+@@ -180,6 +202,195 @@ uint64_t total_vis = 0;
  
  
  extern std::atomic_bool exited;
@@ -896,7 +895,7 @@ index 38140b3..1143bdd 100644
 +        }();
 +
 +        const double end = emscripten_get_now() + std::chrono::duration<double, std::milli>(time_point - std::chrono::high_resolution_clock::now()).count();
-+        const double from = end - 1000.0 / (2 * 60 * ultramodern::get_speed_multiplier());
++        const double from = end - 1000.0 / (2 * initial_vi_rate.load(std::memory_order_relaxed) * ultramodern::get_speed_multiplier());
 +        uint32_t serial = vi_frame_serial;
 +        for (;;) {
 +            const double now = emscripten_get_now();
@@ -967,7 +966,7 @@ index 38140b3..1143bdd 100644
  extern moodycamel::LightweightSemaphore graphics_shutdown_ready;
  
  void set_dummy_vi(bool odd);
-@@ -205,10 +416,31 @@ void vi_thread_func() {
+@@ -214,10 +425,31 @@ void vi_thread_func() {
              // printf("Skipping the next VI wait\n");
              next = std::chrono::high_resolution_clock::now();
          }
@@ -988,7 +987,7 @@ index 38140b3..1143bdd 100644
          ultramodern::sleep_until(next);
          auto time_now = ultramodern::time_since_start();
          // Calculate how many VIs have passed
-         uint64_t new_total_vis = (time_now * (60 * ultramodern::get_speed_multiplier()) / 1000ms) + 1;
+         uint64_t new_total_vis = (time_now * (vi_rate * ultramodern::get_speed_multiplier()) / 1000ms) + 1;
 +#if defined(__EMSCRIPTEN_PTHREADS__)
 +        // A VI that ended on a frame before its time is that VI all the same: counted from the time, it would be the one
 +        // before it again, sent a second time at the next frame (VIs came 64-91 a second).
@@ -999,7 +998,7 @@ index 38140b3..1143bdd 100644
          if (new_total_vis > total_vis + 1) {
              //printf("Skipped % " PRId64 " frames in VI interupt thread!\n", new_total_vis - total_vis - 1);
          }
-@@ -223,6 +455,13 @@ void vi_thread_func() {
+@@ -232,6 +464,13 @@ void vi_thread_func() {
              authored_vi_retrace_count = 0;
          }
  
@@ -1013,7 +1012,7 @@ index 38140b3..1143bdd 100644
          // Queue a screen update for the graphics thread with the current VI register state.
          // Doing this before the VI update is equivalent to updating the screen after the previous frame's scanout finished.
          // A 30 Hz renderer does not need an unbounded queue of identical 60 Hz
-@@ -234,6 +473,7 @@ void vi_thread_func() {
+@@ -243,6 +482,7 @@ void vi_thread_func() {
  
          // Update VI registers and swap VI modes.
          events_context.vi.update_vi();
@@ -1021,7 +1020,7 @@ index 38140b3..1143bdd 100644
  
          // If the game has started, handle sending VI and AI events.
          if (ultramodern::is_game_started()) {
-@@ -282,6 +522,13 @@ void vi_thread_func() {
+@@ -291,6 +531,13 @@ void vi_thread_func() {
  }
  
  void sp_complete() {
@@ -1035,7 +1034,7 @@ index 38140b3..1143bdd 100644
      PTR(OSMesgQueue) mq;
      OSMesg msg;
      {
-@@ -296,6 +543,11 @@ void sp_complete() {
+@@ -305,6 +552,11 @@ void sp_complete() {
  }
  
  void dp_complete() {
@@ -1047,7 +1046,7 @@ index 38140b3..1143bdd 100644
      uint8_t* rdram = events_context.rdram;
      std::lock_guard lock{ events_context.message_mutex };
      ultramodern::enqueue_external_message_src(events_context.dp.mq, events_context.dp.msg, false, ultramodern::EventMessageSource::Dp);
-@@ -356,6 +608,15 @@ void ultramodern::trigger_config_action() {
+@@ -365,6 +617,15 @@ void ultramodern::trigger_config_action() {
      events_context.action_queue.enqueue(UpdateConfigAction{});
  }
  
@@ -1063,7 +1062,7 @@ index 38140b3..1143bdd 100644
  std::atomic<ultramodern::renderer::SetupResult> renderer_setup_result = ultramodern::renderer::SetupResult::Success;
  std::atomic<ultramodern::renderer::GraphicsApi> renderer_chosen_api = ultramodern::renderer::GraphicsApi::Auto;
  
-@@ -390,6 +651,9 @@ void gfx_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_re
+@@ -399,6 +660,9 @@ void gfx_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_re
      while (!exited) {
          // Try to pull an action from the queue
          Action action;
@@ -1073,7 +1072,7 @@ index 38140b3..1143bdd 100644
          if (events_context.action_queue.wait_dequeue_timed(action, 1ms)) {
              // Determine the action type and act on it
              if (const auto* task_action = std::get_if<SpTaskAction>(&action)) {
-@@ -434,6 +698,10 @@ void gfx_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_re
+@@ -443,6 +707,10 @@ void gfx_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_re
                      old_config = new_config;
                  }
              }

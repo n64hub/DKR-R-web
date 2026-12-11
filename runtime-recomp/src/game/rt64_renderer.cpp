@@ -56,6 +56,7 @@
 #if defined(_WIN32)
 #include <Unknwn.h>
 #include <oaidl.h>
+#include "plume_d3d12.h"
 #endif
 #if defined(DKR_EXPERIMENTAL_RACE_TEST)
 #include "netplay/experimental_present_gate.hpp"
@@ -387,6 +388,13 @@ ultramodern::renderer::GraphicsApi MapGraphicsAPI(RT64::UserConfiguration::Graph
         return UM::Auto;
     }
 }
+
+#if defined(_WIN32)
+HRESULT D3D12PipelineError(const RT64::Application& application) {
+    const auto* device = dynamic_cast<const plume::D3D12Device*>(application.device.get());
+    return device ? device->pipelineError.load() : S_OK;
+}
+#endif
 
 } // namespace
 
@@ -1052,7 +1060,7 @@ bool dkr::runtime::RT64Renderer::present_theatre_frame(std::chrono::steady_clock
 }
 
 void dkr::runtime::RT64Renderer::update_screen() {
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) || defined(_WIN32)
     if (dkr::runtime::graphics_health::failed())
         return;
 #endif
@@ -1060,6 +1068,12 @@ void dkr::runtime::RT64Renderer::update_screen() {
     if (application_ == nullptr) {
         return;
     }
+#if defined(_WIN32)
+    if (const HRESULT error = D3D12PipelineError(*application_); FAILED(error)) {
+        graphics_health::record(graphics_health::Stage::GraphicsPipeline, error);
+        return;
+    }
+#endif
     ApplyDisplayRequest(*application_, true);
     const bool keep_awake = render_power::gpu_keep_awake.load();
     if (application_->userConfig.idleWorkActive != keep_awake) {
@@ -1150,7 +1164,10 @@ void dkr::runtime::RT64Renderer::service_online_wait_presentation() {
     const bool waiting = dkr::runtime::netplay::online_wait_active();
     const bool replay = time_trial::watching();
     const bool restart = time_trial::restart_confirmation_pending();
-    if (!waiting && !replay && !restart) {
+    const auto practice = time_trial::practice_phase();
+    const bool practice_paused =
+        practice == time_trial::PracticePhase::Ready || practice == time_trial::PracticePhase::Finished;
+    if (!waiting && !replay && !restart && !practice_paused) {
         wait_replay_deferred_logged_ = false;
         return;
     }
@@ -1833,10 +1850,12 @@ dkr::runtime::CreateRT64Renderer(std::uint8_t* rdram, ultramodern::renderer::Win
     return std::make_unique<RT64Renderer>(rdram, window_handle, developer_mode);
 }
 
-dkr::runtime::graphics_launch::Result dkr::runtime::graphics_launch::probe_renderer(GraphicsApi api) {
+dkr::runtime::graphics_launch::Result
+dkr::runtime::graphics_launch::probe_renderer(GraphicsApi api, const std::filesystem::path& progress) {
     Result result{Status::SurfaceFailed, api, {}, {}, {}};
 #if defined(__ANDROID__) || defined(DKR_IOS) || defined(__EMSCRIPTEN__)
     // A page checks no graphics API (graphics_launch.hpp).
+    (void)progress;
     return result;
 #else
     if (SDL_InitSubSystem(SDL_INIT_VIDEO) != 0) {
@@ -1884,8 +1903,16 @@ dkr::runtime::graphics_launch::Result dkr::runtime::graphics_launch::probe_rende
 #else
     handle = window.get();
 #endif
+    using namespace dkr::runtime::presentation;
+    constexpr std::uint32_t color_image = 0x10000;
     std::vector<std::uint8_t> memory(8U * 1024U * 1024U);
+    // A visible RGBA5551 image exercises RT64's native framebuffer upload and
+    // scanout shaders. A blank VI can pass without exercising either path.
+    std::fill_n(memory.begin() + color_image, kCanonicalViWidth * (kCanonicalViHeight + 1U) * 2U, 0xFF);
+    result.detail = "Initializing the game renderer";
+    write_probe_progress(progress, result);
     RT64Renderer renderer(memory.data(), handle, false, false, api);
+    result.detail.clear();
     const auto chosen = renderer.get_chosen_api();
     if (chosen != GraphicsApi::Auto)
         result.api = chosen;
@@ -1913,14 +1940,36 @@ dkr::runtime::graphics_launch::Result dkr::runtime::graphics_launch::probe_rende
         return result;
     }
     app.enhancementConfig.presentation.mode = RT64::EnhancementConfiguration::Presentation::Mode::Console;
-    *app.core.VI_STATUS_REG = dkr::runtime::presentation::kRetailNtscViStatus;
-    *app.core.VI_WIDTH_REG = 320;
-    *app.core.VI_H_START_REG = 0;
+    *app.core.VI_STATUS_REG = kRetailNtscViStatus;
+    *app.core.VI_ORIGIN_REG = retail_ntsc_vi_origin(color_image);
+    *app.core.VI_WIDTH_REG = kCanonicalViWidth;
+    *app.core.VI_H_START_REG = 0x006C02EC;
+    *app.core.VI_V_START_REG = 0x2501FF;
+    *app.core.VI_X_SCALE_REG = 0x200;
+    *app.core.VI_Y_SCALE_REG = 0x400;
+    result.detail = "Uploading and presenting the first game framebuffer";
+    write_probe_progress(progress, result);
     app.updateScreen();
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     do {
+#if defined(_WIN32)
+        const auto* device = dynamic_cast<const plume::D3D12Device*>(app.device.get());
+        if (device) {
+            const HRESULT pipeline_error = device->pipelineError.load();
+            const HRESULT removed = device->d3d->GetDeviceRemovedReason();
+            if (FAILED(pipeline_error) || FAILED(removed)) {
+                char detail[128];
+                std::snprintf(detail, sizeof(detail), "Direct3D 12 %s failed (0x%08lX).",
+                              FAILED(pipeline_error) ? "pipeline" : "device",
+                              static_cast<unsigned long>(FAILED(pipeline_error) ? pipeline_error : removed));
+                result.detail = detail;
+                return result;
+            }
+        }
+#endif
         if (app.sharedQueueResources->totalPresentations.load(std::memory_order_relaxed) != 0) {
             result.status = Status::Ready;
+            result.detail.clear();
             break;
         }
         SDL_PumpEvents();

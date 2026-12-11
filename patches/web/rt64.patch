@@ -3449,8 +3449,596 @@ index 4181a2c..9799533 100644
          }
      }
  
+diff --git a/src/hle/rt64_present_queue.cpp b/src/hle/rt64_present_queue.cpp
+--- a/src/hle/rt64_present_queue.cpp
++++ b/src/hle/rt64_present_queue.cpp
+@@ -7,6 +7,10 @@
+ #include "common/rt64_thread.h"
+ #include "rhi/rt64_render_hooks.h"
+ 
++#if defined(__EMSCRIPTEN__)
++#   include <emscripten.h>
++#endif
++
+ #include "rt64_workload_queue.h"
+ 
+ namespace RT64 {
+@@ -36,6 +40,12 @@ namespace RT64 {
+     }
+ 
+     void PresentQueue::advanceToNextPresent() {
++        // For present-stats, when the present was queued: before the stall below, which waits only while the present
++        // thread is the whole queue behind.
++        if (presentStats) {
++            presentQueued[writeCursor] = Timer::current();
++        }
++
+         int nextWriteCursor = (writeCursor + 1) % presents.size();
+ 
+         // Stall the thread until the barrier is lifted if we're trying to write on a present being used by the GPU.
+@@ -88,6 +98,15 @@ namespace RT64 {
+ 
+         viRenderer = std::make_unique<VIRenderer>();
+ 
++#   if defined(__EMSCRIPTEN__)
++        // A page opened with ?uncapped measures how many presents a second it can make: plume reports the display's rate
++        // as the query's (360), the frames are interpolated to it, and none are paced (pace()), so that what the GPU
++        // and the browser can take is what is presented. The interpolated frames take turns in 8 color targets of the
++        // game's framebuffer at the output's scale (WorkloadQueue's InterpolatedTargetSlots), 0.25-0.55 GB at 3840x2000.
++        uncapped = MAIN_THREAD_EM_ASM_INT({ return new URLSearchParams(location.search).has('uncapped') ? 1 : 0; }) != 0;
++        presentStats = MAIN_THREAD_EM_ASM_INT({ return new URLSearchParams(location.search).has('present-stats') ? 1 : 0; }) != 0;
++#   endif
++
+         presentThreadRunning = true;
+         presentThread = new std::thread(&PresentQueue::threadLoop, this);
+     }
+@@ -121,9 +140,28 @@ namespace RT64 {
+         std::lock(workloadLock, managerLock);
+         const bool usingMSAA = (targetManager.multisampling.sampleCount > 1);
+ 
++        // Presents are paced to a lower rate while the GPU can't keep up (pace()).
++        const uint32_t pacedRate = ext.sharedResources->pacedRate;
++        if ((pacedRate > 0) && (pacedRate < targetRate)) {
++            targetRate = pacedRate;
++        }
++
++        // The rows of the shown framebuffer before the VI's origin, which the VI renderer draws as the origin's row.
++        uint32_t rowsBeforeOrigin = 0;
++
+         RenderTarget *colorTarget = nullptr;
+         int32_t framesToPresent = 1;
++        bool shownAgain = false;
++#   if RT64_GAME_FRAME_WORKLOADS
++        // The counters are taken under the lock the workload thread switches them under, and held until this present ends
++        // (InterpolatedFrameCounters::inUse).
++        ext.sharedResources->interpolatedMutex.lock();
++#   endif
+         InterpolatedFrameCounters &frameCounters = ext.sharedResources->interpolatedFrames[ext.sharedResources->interpolatedFramesIndex];
++#   if RT64_GAME_FRAME_WORKLOADS
++        frameCounters.inUse = true;
++        ext.sharedResources->interpolatedMutex.unlock();
++#   endif
+ 
+         // Perform any external write operations indicated by the event.
+         if (!present.fbOperations.empty()) {
+@@ -142,6 +180,11 @@ namespace RT64 {
+             Framebuffer *viFb = nullptr;
+             if (!viewRDRAM) {
+                 viFb = fbManager.find(present.screenVI.fbAddress());
++
++                // Where the estimate a row before the origin finds none, the framebuffer at the origin is the one shown
++                // (FramebufferManager::shownAddress()). Taken on a line of its own, off the one Jet Force Gemini's page
++                // patches around.
++                viFb = (viFb != nullptr) ? viFb : fbManager.find(fbManager.shownAddress(present.screenVI));
+             }
+ 
+             Framebuffer *presentFb = viFb;
+@@ -174,11 +217,19 @@ namespace RT64 {
+                     if (!present.debuggerFramebuffer.view && (presentationMode == EnhancementConfiguration::Presentation::Mode::SkipBuffering)) {
+                         for (size_t h = 0; h < viHistory.history.size(); h++) {
+                             const VIHistory::Present &entry = viHistory.history[h];
+-                            if ((colorFb->addressStart == entry.vi.fbAddress()) && (colorFb->width == entry.fbWidth) && (colorFb->siz == entry.vi.fbSiz()) && entry.vi.compatibleWith(present.screenVI)) {
++                            if ((colorFb->addressStart == fbManager.shownAddress(entry.vi)) &&(colorFb->width == entry.fbWidth) && (colorFb->siz == entry.vi.fbSiz()) && entry.vi.compatibleWith(present.screenVI)) {
+                                 presentFb = colorFb;
+                                 break;
+                             }
+                         }
++
++                        // The framebuffer the frame shows (colorImageShownAddress) is shown where the last three VIs miss it,
++                        // not an earlier color image of the frame's that they hold: Mario Golf's course alone, drawn into the
++                        // framebuffer it showed two frames before as it turned a putt's aim from two framebuffers to a third.
++                        if ((ext.sharedResources->colorImageShownAddress != 0) && (colorFb != presentFb) &&
++                            (colorFb->addressStart == ext.sharedResources->colorImageShownAddress)) {
++                            presentFb = colorFb;
++                        }
+                     }
+ 
+                     // Present early (or games that behave like it) will make it so that the presented image is a color image
+@@ -191,7 +242,19 @@ namespace RT64 {
+                 }
+ 
+                 if (presentFb->interpolationEnabled) {
+-                    framesToPresent = frameCounters.count;
++                    // A frame whose frames a present has shown is shown again by none (InterpolatedFrameCounters::shown).
++                    {
++                        std::scoped_lock<std::mutex> interpolatedLock(ext.sharedResources->interpolatedMutex);
++                        shownAgain = (frameCounters.count > 1) && frameCounters.shown;
++                    }
++
++                    // The workload thread resizes the manager's targets as it draws (RenderTarget::resize() frees their
++                    // textures), so this frame's own target stays held (workloadLock, above) until that frame is drawn, and
++                    // is let go before an interpolated frame is waited for, which that thread draws holding it. Unheld, a
++                    // resize as Turok's page let its game go after the boot shaders freed the textures the present had just
++                    // taken, and Firefox stopped on a call through the freed texture's wrapper.
++
++                    framesToPresent = shownAgain ? 0 : frameCounters.count;
+                 }
+ 
+                 RenderTargetKey colorTargetKey(presentFb->addressStart, presentFb->width, presentFb->siz, Framebuffer::Type::Color);
+@@ -215,6 +278,9 @@ namespace RT64 {
+                 if (!present.paused && (viHistory.top().vi != present.screenVI)) {
+                     viHistory.pushVI(present.screenVI, viFb->width);
+                 }
++
++                // A framebuffer the game drew is laid out as the one at the VI, a framebuffer the debugger shows is shown whole.
++                rowsBeforeOrigin = present.debuggerFramebuffer.view ? 0 : present.screenVI.rowsBeforeOrigin(viFb->addressStart);
+             }
+             else {
+                 uint32_t fbAddress = present.screenVI.fbAddress();
+@@ -233,6 +299,7 @@ namespace RT64 {
+                 colorTarget->downsampleMultiplier = 1;
+ 
+                 scratchFb.nativeTarget.resetBufferHistory();
++                rowsBeforeOrigin = present.screenVI.rowsBeforeOrigin(fbAddress);
+ 
+                 {
+                     RenderWorkerExecution workerExecution(ext.presentGraphicsWorker);
+@@ -273,6 +340,7 @@ namespace RT64 {
+                     workloadLock.unlock();
+                 }
+                 const uint32_t targetIndex = usingMSAA ? i : (i - 1);
++                PhaseTimer phaseTimer(this, PhaseInterpolated);
+                 std::unique_lock<std::mutex> interpolatedLock(ext.sharedResources->interpolatedMutex);
+                 ext.sharedResources->interpolatedCondition.wait(interpolatedLock, [&]() {
+                     return (frameCounters.available > targetIndex) || ((frameCounters.available == targetIndex) && frameCounters.skipped);
+@@ -289,7 +357,8 @@ namespace RT64 {
+ 
+                 if (i < framesToPresent) {
+                     uint32_t targetIndex = usingMSAA ? i : (i - 1);
+-                    colorTarget = ext.sharedResources->interpolatedColorTargets[targetIndex].get();
++                    const auto &interpolatedTargets = ext.sharedResources->interpolatedColorTargets;
++                    colorTarget = interpolatedTargets[targetIndex % interpolatedTargets.size()].get();
+                 }
+                 else {
+                     colorTarget = nullptr;
+@@ -301,7 +370,9 @@ namespace RT64 {
+ 
+             uint32_t swapChainIndex = 0;
+             const bool presentFrame = (i < framesToPresent) && swapChainValid;
++            std::optional<PhaseTimer> drawTimer;
+             if (presentFrame) {
++                drawTimer.emplace(this, PhaseDraw);
+                 swapChainValid = ext.swapChain->acquireTexture(acquiredSemaphore.get(), &swapChainIndex);
+             }
+ 
+@@ -315,6 +386,7 @@ namespace RT64 {
+                 
+                 VIRenderer::RenderParams renderParams;
+                 if (colorTarget != nullptr) {
++                    renderParams.rowsBeforeOrigin = rowsBeforeOrigin;
+                     renderParams.device = ext.device;
+                     renderParams.commandList = commandList;
+                     renderParams.swapChain = ext.swapChain;
+@@ -355,6 +427,18 @@ namespace RT64 {
+                     drawHook(commandList, swapChainFramebuffer);
+                 }
+ 
++                // RT64_FRAME_DUMP: the frame shown, read back for a test (rt64_frame_dump.h).
++                if (FrameDump *frameDump = FrameDump::get()) {
++                    // The color image's address of the framebuffer colorTarget holds: the one its key named for the game's
++                    // own frame (the framebuffer the present took, or the VI's origin where RDRAM is shown), and the
++                    // interpolation target's for a frame between, whose kept targets are named by the first they held.
++                    const bool between = (framesToPresent > 1) && (usingMSAA || (i > 0));
++                    const uint32_t shownAddress = (colorTarget == nullptr) ? 0 :
++                        (between ? frameCounters.interpolationAddress : colorTarget->addressForName);
++                    frameDump->readback(renderParams, present.presentId, uint32_t(i), uint32_t(framesToPresent), frameCounters.workloadId,
++                        shownAddress);
++                }
++
+                 {
+                     const std::scoped_lock lock(inspectorMutex);
+                     if (inspector != nullptr) {
+@@ -381,6 +465,7 @@ namespace RT64 {
+                 }
+             }
+ 
++            drawTimer.reset();
+             if (workloadLock.owns_lock()) {
+                 managerLock.unlock();
+                 workloadLock.unlock();
+@@ -390,6 +475,7 @@ namespace RT64 {
+                 {
+                     std::unique_lock<std::mutex> interpolatedLock(ext.sharedResources->interpolatedMutex);
+                     frameCounters.presented = frameCountersNextPresented;
++                    frameCounters.shown = frameCounters.shown || (frameCountersNextPresented >= frameCounters.count);
+                 }
+ 
+                 ext.sharedResources->interpolatedCondition.notify_all();
+@@ -403,15 +489,54 @@ namespace RT64 {
+             if (presentFrame && swapChainValid) {
+                 // Wait until the approximate time the next present should be at the current intended rate.
+                 if ((presentTimestamp != Timestamp()) && (targetRate > 0) && (targetRate > viOriginalRate)) {
++#               if defined(__EMSCRIPTEN__)
++                    // On a fixed timeline: each present's slot is one period after the last one's, not after the moment
++                    // it went out, so the time spent past a slot (the sleep waking on the browser's timer, wait()'s trip
++                    // to the page's thread) isn't added to every period. In Chrome the pages of games below the
++                    // display's rate presented every 18 ms, 55.6 a second, where those at its rate, which never sleep
++                    // here, presented 60. A present a whole period past its slot or more starts the slots from itself.
++                    // Where the swap chain learns of the display's frames as they come (WebGPU), it sleeps: until a
++                    // frame where timed waits end late, else until the slot, woken by the frames and spun from the last
++                    // (plume-web e16e003: this thread's 100 us sleeps in Chrome now and then took a tick).
++                    const auto presentPeriod = std::chrono::nanoseconds(1'000'000'000 / targetRate);
++                    if ((presentSlot == Timestamp()) || ((presentTimestamp - presentSlot) >= presentPeriod)) {
++                        presentSlot = presentTimestamp;
++                    }
++
++                    presentSlot += presentPeriod;
++                    const bool slotAhead = presentStats && (presentSlot > Timer::current());
++                    {
++                        PhaseTimer phaseTimer(this, PhaseSleep);
++                        if (!ext.swapChain->sleepUntil(std::chrono::steady_clock::now() + (presentSlot - Timer::current()))) {
++                            Timer::preciseSleepUntil(presentSlot);
++                        }
++                    }
++
++                    // Only a sleep that had a slot to wait for woke past it: one already past (after a stall) didn't sleep.
++                    if (slotAhead) {
++                        busyLateMicro += std::max(Timer::deltaMicroseconds(presentSlot, Timer::current()), int64_t(0));
++                    }
++#               else
+                     Timer::preciseSleepUntil(presentTimestamp + std::chrono::nanoseconds(1'000'000'000 / targetRate));
++#               endif
++                }
++#           if defined(__EMSCRIPTEN__)
++                else {
++                    presentSlot = Timestamp();
+                 }
++#           endif
+ 
+                 if (presentWaitEnabled) {
++                    PhaseTimer phaseTimer(this, PhaseWait);
+                     ext.swapChain->wait();
+                 }
+ 
+                 RenderCommandSemaphore *waitSemaphore = drawSemaphores[swapChainIndex].get();
++#           if defined(__EMSCRIPTEN__)
++                pacingShown++;
++#           endif
+                 presentTimestamp = Timer::current();
++                PhaseTimer phaseTimer(this, PhasePresent);
+                 swapChainValid = ext.swapChain->present(swapChainIndex, &waitSemaphore, 1);
+                 presentProfiler.logAndRestart();
+                 if (swapChainValid) {
+@@ -427,6 +552,19 @@ namespace RT64 {
+                 }
+             }
+         }
++
++        if (shownAgain) {
++            notifyPresentId(present);
++        }
++
++#   if RT64_GAME_FRAME_WORKLOADS
++        {
++            std::scoped_lock<std::mutex> interpolatedLock(ext.sharedResources->interpolatedMutex);
++            frameCounters.inUse = false;
++        }
++
++        ext.sharedResources->interpolatedCondition.notify_all();
++#   endif
+     }
+ 
+     void PresentQueue::skipInterpolation() {
+@@ -439,6 +577,205 @@ namespace RT64 {
+         ext.sharedResources->interpolatedCondition.notify_all();
+     }
+ 
++    // Frames interpolated to the display's rate are drawn for evenly spaced moments, so motion looks even only if each
++    // is presented. When the GPU can't keep up, a game frame whose present is still waiting behind the next one is
++    // dropped whole, and the rest get one, two or three presents: some frames shown three times, some never. That
++    // happens in Chrome and Firefox alike on a laptop's integrated graphics. So while frames are being dropped (one
++    // present in ten or more over 2 s, 4 at least), each game frame gets fewer presents, a number that divides the
++    // display's rate evenly (a 30 fps game on a 60 Hz display: 1, at 30 a second), and a while later it tries the
++    // number above again: after 10 s, twice as long each time it falls straight back (2 min at most). The number is
++    // kept, not the rate, since a game's own rate moves (Banjo-Kazooie's between 20 and 30). A present dropped now and
++    // then is not the GPU falling behind: a pipeline built behind the game (Chrome) drops one every second or two, and
++    // counting those (2 in a second) held GoldenEye's cast credits, 8-12 game frames a second, at one present a frame
++    // for 10-30 s. Nor is a burst of a few: presents stop while the game waits for prebuilt shaders, come through at once
++    // after, and the GPU is busy for a moment with what it was given, so drops are counted over a whole 2 s of presents,
++    // never fewer: judged on the first few dozen after a wait, or after a try of the number above (which starts the count
++    // again), 4 dropped were enough, and Donkey Kong 64 in Firefox went to 30 presents a second right after its boot's
++    // wait and stayed there for 70 s, each try falling straight back. And the count starts again a second after any such
++    // wait ends: a wait shorter than 2 s left presents from before it in the count beside the burst after it, and
++    // Banjo-Kazooie in Chrome went to 30 a second 0.4 s after its 1.5 s wait, for 10 s. A game at about the display's
++    // rate (a launcher's 60 on a 59-61 Hz display) has nothing to be paced to, and its drops while a page loads aren't
++    // counted either. Nor is a page opened with ?uncapped paced, which drops presents by design. Nor are presents counted
++    // while the page is hidden, when none is presented (below), or for a second after, as after a wait: a hidden page's
++    // presents dropped while the browser held its present callbacks (plume's isHidden()), and Mario Kart 64's page on a
++    // 240 Hz display went from 114 presents a second to 60 while hidden, each try of the number above falling straight
++    // back and doubling the time to the next, so it stayed at 60 for 80 s after the tab came back. Nor are presents
++    // dropped while the presents before them went out on their slots: the GPU kept up, and presents were only queued
++    // sooner than the slots their game frames were given, which fewer presents a frame shows no more evenly. So drops
++    // count only while fewer than 95% of the presents the window's rate makes went out in it. Dinosaur Planet's page,
++    // in the CloudRunner flight, queued 45 presents a second for 30 game frames, with the GPU 2% busy, and stayed at
++    // one present a game frame (45 a second, 240 at the display's rate) for the last 65 s of a play: at each try of
++    // the number above it dropped a present in ten or more while the present thread slept until every slot.
++    // A page opened with ?present-stats prints where the present thread's time went before each present it drops
++    // (reportDroppedPresent()).
++    void PresentQueue::pace(bool presentDropped) {
++        const uint32_t targetRate = ext.sharedResources->targetRate;
++        const uint32_t originalRate = ext.sharedResources->viOriginalRate;
++        auto setPacedRate = [&](uint32_t pacedRate) {
++            if ((pacedRate == 0) != (ext.sharedResources->pacedRate == 0)) {
++                const char *what = (pacedRate > 0) ? "paced to the game's frames while the GPU falls behind" : "back at the display's rate";
++                printf("RT64: presents %s (the game at %u frames a second)\n", what, originalRate);
++            }
++
++            ext.sharedResources->pacedRate = pacedRate;
++        };
++
++        // Whether a number of presents a game frame is fewer than the display's rate gives it (by more than 5%), and
++        // whether it is spaced evenly on the display: the display's rate a whole multiple of the presents' (within 5%,
++        // for a 59 Hz display), or one a frame.
++        auto isFewer = [&](uint32_t multiple) {
++            return (multiple * originalRate * 20) < (targetRate * 19);
++        };
++
++        if (uncapped || (targetRate == 0) || (originalRate == 0) || !isFewer(1)) {
++            pacingMultiple = 0;
++            pacingPresents.clear();
++            pacingDropped = 0;
++            setPacedRate(0);
++            return;
++        }
++
++        auto isEven = [&](uint32_t multiple) {
++            const uint32_t rate = multiple * originalRate;
++            const uint32_t whole = (targetRate + rate / 2) / rate;
++            return (multiple == 1) || ((whole > 0) && (uint32_t(std::abs(int(targetRate) - int(whole * rate))) * 20 <= targetRate));
++        };
++
++        // The most presents a game frame can get that are fewer and even, at most a number, or one.
++        auto pacedMultipleAtMost = [&](uint32_t multiple) {
++            while ((multiple > 1) && (!isFewer(multiple) || !isEven(multiple))) {
++                multiple--;
++            }
++
++            return std::max(multiple, 1U);
++        };
++
++        const Timestamp now = Timer::current();
++        const int64_t minRetryMicro = 10'000'000;
++        const int64_t maxRetryMicro = 120'000'000;
++        const int64_t fallBackMicro = 3'000'000;
++        if (pacingRetryMicro == 0) {
++            pacingRetryMicro = minRetryMicro;
++            pacingChanged = now;
++        }
++
++        const uint32_t prebuildWaits = ext.sharedResources->prebuildWaits;
++        if (prebuildWaits != pacingPrebuildWaits) {
++            pacingPrebuildWaits = prebuildWaits;
++            pacingWaited = now;
++        }
++
++        if (ext.swapChain->isHidden()) {
++            pacingWaited = now;
++        }
++
++        if ((pacingWaited != Timestamp()) && (Timer::deltaMicroseconds(pacingWaited, now) < 1'000'000)) {
++            pacingPresents.clear();
++            pacingDropped = 0;
++            return;
++        }
++
++        pacingPresents.push_back({ now, presentDropped, pacingShown });
++        pacingDropped += presentDropped ? 1 : 0;
++        while (Timer::deltaMicroseconds(pacingPresents.front().time, now) > 2'000'000) {
++            pacingDropped -= pacingPresents.front().dropped ? 1 : 0;
++            pacingPresents.pop_front();
++        }
++
++        // The rate presents are meant to go out at (present()'s), and whether fewer went out in the window.
++        const int64_t windowMicro = Timer::deltaMicroseconds(pacingPresents.front().time, now);
++        const uint32_t presentRate = (pacingMultiple > 0) ? std::min(pacedMultipleAtMost(pacingMultiple) * originalRate, targetRate) : targetRate;
++        const uint64_t shown = pacingShown - pacingPresents.front().shown;
++        const bool shownBehind = (shown * 1'000'000 * 20) < (uint64_t(presentRate) * uint64_t(windowMicro) * 19);
++        const bool wholeWindow = windowMicro >= 1'900'000;
++        const bool fallingBehind = wholeWindow && shownBehind && (pacingDropped >= 4) && ((pacingDropped * 10) >= pacingPresents.size());
++        const int64_t sinceChange = Timer::deltaMicroseconds(pacingChanged, now);
++        if (fallingBehind && (pacingMultiple != 1)) {
++            pacingMultiple = pacedMultipleAtMost((pacingMultiple > 0) ? (pacingMultiple - 1) : (targetRate / originalRate));
++
++            if ((pacingRaised != Timestamp()) && (Timer::deltaMicroseconds(pacingRaised, now) < fallBackMicro)) {
++                pacingRetryMicro = std::min(pacingRetryMicro * 2, maxRetryMicro);
++            }
++
++            pacingPresents.clear();
++            pacingDropped = 0;
++            pacingChanged = now;
++        }
++        else if ((pacingMultiple > 0) && (sinceChange >= pacingRetryMicro)) {
++            do {
++                pacingMultiple++;
++            } while (isFewer(pacingMultiple) && !isEven(pacingMultiple));
++
++            if (!isFewer(pacingMultiple)) {
++                pacingMultiple = 0;
++            }
++
++            pacingPresents.clear();
++            pacingDropped = 0;
++            pacingChanged = now;
++            pacingRaised = now;
++        }
++        else if ((pacingMultiple == 0) && (sinceChange >= maxRetryMicro)) {
++            pacingRetryMicro = minRetryMicro;
++        }
++
++        // The game's rate may have moved since the number was picked, so it is the even number at most that large.
++        setPacedRate((pacingMultiple > 0) ? (pacedMultipleAtMost(pacingMultiple) * originalRate) : 0);
++    }
++
++    PresentQueue::PhaseTimer::PhaseTimer(PresentQueue *queue, PresentPhase phase) : queue(queue), phase(phase) {
++        if (queue->presentStats) {
++            start = Timer::current();
++        }
++    }
++
++    PresentQueue::PhaseTimer::~PhaseTimer() {
++        if (queue->presentStats) {
++            queue->busyPhaseMicro[phase] += Timer::deltaMicroseconds(start, Timer::current());
++        }
++    }
++
++    void PresentQueue::resetBusyFrames() {
++        busyPhaseMicro.fill(0);
++        busyLateMicro = 0;
++        busyFrames = 0;
++        busyStart = Timer::current();
++    }
++
++    // With present-stats, a line for each present dropped because the next was already queued behind it (what pace()
++    // counts): how long it waited, and where the present thread's time went in the game frames since it last waited for
++    // a present or dropped one, as each frame's share: waiting for its workload, for the next interpolated frame, drawing
++    // and submitting each present, sleeping until each one's slot (and how far past the slots it woke), wait() (for
++    // fewer presents in flight, and the trips to the device thread it makes to ask), the present() calls, and the rest.
++    // The thread fell a game frame behind in those frames, so what grew in them is what dropped the present.
++    void PresentQueue::reportDroppedPresent(int droppedCursor, int nextCursor) {
++        const Timestamp now = Timer::current();
++        const double waitedMs = Timer::deltaMicroseconds(presentQueued[droppedCursor], now) / 1000.0;
++        const double nextMs = Timer::deltaMicroseconds(presentQueued[droppedCursor], presentQueued[nextCursor]) / 1000.0;
++        if (busyFrames == 0) {
++            printf("RT64: present dropped (it waited %.1f ms, the next came %.1f ms after it)\n", waitedMs, nextMs);
++        }
++        else {
++            const double frameMs = Timer::deltaMicroseconds(busyStart, now) / 1000.0 / busyFrames;
++            auto phaseMs = [&](PresentPhase phase) {
++                return busyPhaseMicro[phase] / 1000.0 / busyFrames;
++            };
++
++            double restMs = frameMs;
++            for (uint32_t p = 0; p < PhaseCount; p++) {
++                restMs -= phaseMs(PresentPhase(p));
++            }
++
++            printf("RT64: present dropped (it waited %.1f ms, the next came %.1f ms after it); the %u game frames before it "
++                "since the present thread last waited took %.1f ms each: workload %.1f, interpolated %.1f, draw %.1f, "
++                "sleep %.1f (%.1f past the slots), wait() %.1f, present() %.1f, the rest %.1f\n",
++                waitedMs, nextMs, busyFrames, frameMs, phaseMs(PhaseWorkload), phaseMs(PhaseInterpolated), phaseMs(PhaseDraw),
++                phaseMs(PhaseSleep), busyLateMicro / 1000.0 / busyFrames, phaseMs(PhaseWait), phaseMs(PhasePresent), restMs);
++        }
++
++        resetBusyFrames();
++    }
++
+     void PresentQueue::notifyPresentId(const Present &present) {
+         {
+             std::scoped_lock<std::mutex> cursorLock(presentIdMutex);
+@@ -469,12 +806,15 @@ namespace RT64 {
+ 
+         int processCursor = -1;
+         bool skipPresent = false;
++        bool newerQueued = false;
+         uint32_t displayTimingRate = UINT32_MAX;
+         const bool displayTiming = ext.device->getCapabilities().displayTiming;
+         bool swapChainValid = !ext.swapChain->needsResize();
+         while (presentThreadRunning) {
++            bool waited = false;
+             {
+                 std::unique_lock<std::mutex> cursorLock(cursorMutex);
++                waited = (writeCursor == threadCursor);
+                 cursorCondition.wait(cursorLock, [&]() {
+                     return (writeCursor != threadCursor) || !presentThreadRunning;
+                 });
+@@ -482,7 +822,23 @@ namespace RT64 {
+                 if (presentThreadRunning) {
+                     processCursor = threadCursor;
+                     threadCursor = (threadCursor + 1) % presents.size();
+-                    skipPresent = (writeCursor != threadCursor);
++#               if defined(__EMSCRIPTEN__)
++                    // Decided once this present's workload is done (below).
++                    newerQueued = false;
++#               else
++                    newerQueued = (writeCursor != threadCursor);
++#               endif
++                }
++            }
++
++            // present-stats: a game frame ended at each present the thread came to without waiting for it, unless the one
++            // before was dropped (a second of a burst, reported without the frames).
++            if (presentStats && (processCursor >= 0)) {
++                if (waited) {
++                    resetBusyFrames();
++                }
++                else if (!lastPresentDropped) {
++                    busyFrames++;
+                 }
+             }
+ 
+@@ -524,15 +880,49 @@ namespace RT64 {
+                     }
+                 }
+ 
+-                skipPresent = skipPresent || ext.swapChain->isEmpty();
++                skipPresent = newerQueued || ext.swapChain->isEmpty();
++
++#           if defined(__EMSCRIPTEN__)
++                // A hidden page shows nothing, and in Chrome a present's wait could hold this thread for seconds there
++                // (plume's isHidden()), and the game behind it, whose sound broke up. So it presents nothing until shown.
++                skipPresent = skipPresent || ext.swapChain->isHidden();
++#           endif
+ 
+                 Present &present = presents[processCursor];
+-                ext.workloadQueue->waitForWorkloadId(present.workloadId);
++                {
++                    PhaseTimer phaseTimer(this, PhaseWorkload);
++                    ext.workloadQueue->waitForWorkloadId(present.drawnWorkloadId);
++                }
+ 
+                 if (!presentThreadRunning) {
+                     continue;
+                 }
+ 
++#           if defined(__EMSCRIPTEN__)
++                // A present is dropped for a newer one only if the newer one's workload is done too, so it can be shown in
++                // its place now. Decided when this one was taken from the queue, before its workload, a page whose workloads
++                // end later than the game's next present comes (a phone's CPU, slowed by its heat, at a level's start) found
++                // a newer one queued each time and dropped every present: Banjo-Tooie on a Galaxy S21 went on at 15-20 game
++                // frames a second showing none, for good. Workloads end in order, so the next one is the one to look at.
++                {
++                    const std::scoped_lock cursorLock(cursorMutex);
++                    newerQueued = (writeCursor != threadCursor) && ext.workloadQueue->isWorkloadDone(presents[threadCursor].drawnWorkloadId);
++                }
++
++                skipPresent = skipPresent || newerQueued;
++#           endif
++
++                if (presentStats) {
++                    lastPresentDropped = newerQueued;
++                    if (newerQueued) {
++                        reportDroppedPresent(processCursor, threadCursor);
++                    }
++                }
++
++#           if defined(__EMSCRIPTEN__)
++                pace(skipPresent && !ext.swapChain->isEmpty());
++#           endif
++
+                 if (skipPresent) {
+                     skipInterpolation();
+                     notifyPresentId(present);
 diff --git a/src/hle/rt64_state.cpp b/src/hle/rt64_state.cpp
-index ca67a31..8289ad1 100644
 --- a/src/hle/rt64_state.cpp
 +++ b/src/hle/rt64_state.cpp
 @@ -7,6 +7,13 @@
@@ -4332,9 +4920,9 @@ index ca67a31..8289ad1 100644
                          {
                              RenderWorkerExecution workerExecution(worker);
                              thread_local std::vector<uint32_t> fbDiscards;
-@@ -2003,12 +2522,16 @@ namespace RT64 {
-                         // Only update the hash if it's not a discard.
-                         if (present.fbOperations.front().type == FramebufferOperation::Type::WriteChanges) {
+@@ -2004,12 +2523,16 @@ namespace RT64 {
+                         if (!present.fbOperations.empty() &&
+                             present.fbOperations.front().type == FramebufferOperation::Type::WriteChanges) {
                              screenFb->RAMHash = currentHash;
 +                            screenFb->RAMHashCopied = false;
                              fbChangesMade = true;
@@ -4349,7 +4937,7 @@ index ca67a31..8289ad1 100644
                  }
                  else {
                      screenFb = nullptr;
-@@ -2022,6 +2545,15 @@ namespace RT64 {
+@@ -2023,6 +2546,15 @@ namespace RT64 {
                  memcpy(present.storage.data(), &RDRAM[screenFbAddress], screenFbBytes);
                  uint64_t newScreenHash = XXH3_64bits(present.storage.data(), screenFbBytes);
                  screenChangesMade = (newScreenHash != lastScreenHash);
@@ -4365,7 +4953,7 @@ index ca67a31..8289ad1 100644
                  lastScreenHash = newScreenHash;
              }
          }
-@@ -2029,9 +2561,18 @@ namespace RT64 {
+@@ -2030,9 +2562,18 @@ namespace RT64 {
          // We only push a new present event to the timeline when it's necessary.
          if (fromEarlyPresent || viDifferent || fbChangesMade || screenChangesMade) {
              // Push a new renderer event to the timeline for presenting this VI.
@@ -4385,7 +4973,7 @@ index ca67a31..8289ad1 100644
  
              // This presentation originates from screen changes being made manually by the CPU
              // or the game somehow not doing some form of buffering (instant input romhacks).
-@@ -2050,6 +2591,9 @@ namespace RT64 {
+@@ -2051,6 +2592,9 @@ namespace RT64 {
          renderTargetManager.destroyAll();
          renderTargetManager.setMultisampling(multisampling);
          dummyDepthTarget.reset();
@@ -4395,7 +4983,7 @@ index ca67a31..8289ad1 100644
          framebufferRenderer->updateMultisampling();
          updateRenderFlagSampleCount();
      }
-@@ -2739,12 +3283,106 @@ namespace RT64 {
+@@ -2740,12 +3284,106 @@ namespace RT64 {
          workload.debuggerCamera = debuggerInspector.camera;
          workload.debuggerRenderer = debuggerInspector.renderer;
          workload.paused = paused;
@@ -4502,7 +5090,7 @@ index ca67a31..8289ad1 100644
          present.debuggerFramebuffer.address = debuggerInspector.renderer.framebufferAddress;
          present.debuggerFramebuffer.view = (debuggerInspector.renderer.framebufferIndex >= 0);
      }
-@@ -2803,6 +3441,25 @@ namespace RT64 {
+@@ -2804,6 +3442,25 @@ namespace RT64 {
          extended.renderToRAM = renderToRAM;
      }
  
@@ -5648,6 +6236,195 @@ index 27659ec..3b8d1cd 100644
          MipConfiguration::generate.store(enabled);
          MipConfiguration::originals=0; MipConfiguration::replacements=0;
          MipConfiguration::authored=0; MipConfiguration::singleLevel=0;
+diff --git a/src/render/rt64_native_target.cpp b/src/render/rt64_native_target.cpp
+--- a/src/render/rt64_native_target.cpp
++++ b/src/render/rt64_native_target.cpp
+@@ -13,6 +13,21 @@
+ #include "rt64_render_worker.h"
+ 
+ namespace RT64 {
++#if defined(__EMSCRIPTEN__)
++    template<typename T>
++    static uint32_t countDifferent(const uint8_t *a, const uint8_t *b, uint32_t count) {
++        uint32_t different = 0;
++        for (uint32_t i = 0; i < count; i++) {
++            T x, y;
++            memcpy(&x, a + i * sizeof(T), sizeof(T));
++            memcpy(&y, b + i * sizeof(T), sizeof(T));
++            different += (x != y) ? 1 : 0;
++        }
++
++        return different;
++    }
++#endif
++
+     // NativeTarget
+ 
+     NativeTarget::NativeTarget() { }
+@@ -37,6 +52,9 @@ namespace RT64 {
+         readBuffer.nativeUploadBuffer.reset();
+         readBuffer.nativeBuffer = worker->device->createBuffer(RenderBufferDesc::DefaultBuffer(bufferSize, RenderBufferFlag::STORAGE | RenderBufferFlag::UNORDERED_ACCESS | RenderBufferFlag::FORMATTED));
+         readBuffer.nativeBufferSize = bufferSize;
++#   if defined(__EMSCRIPTEN__)
++        readBuffer.uploadedDataValid = false;
++#   endif
+     }
+ 
+     RenderFormat NativeTarget::getBufferFormat(uint8_t siz) const {
+@@ -144,8 +162,47 @@ namespace RT64 {
+ 
+             readBuffer.readDescSet->setBuffer(readBuffer.readDescSet->gCurInput, previousReadBuffer->nativeBuffer.get(), previousReadBuffer->nativeBufferSize, previousBufferView);
+         }
++#   if defined(__EMSCRIPTEN__)
++        // Without a previous buffer the set keeps whatever buffer gCurInput was given the last time, which a later
++        // createReadBuffer() of that slot may have freed since. Plume's WebGPU set builds its bind group from every
++        // binding at the next dispatch that uses it, so it would read the freed buffer, where a native backend wrote
++        // the descriptor once and never looks at it again. FbReadAnyFullCS doesn't read gCurInput.
++        else {
++            readBuffer.readDescSet->setBuffer(readBuffer.readDescSet->gCurInput, nullptr);
++        }
++#   endif
++
++        // On WebGPU, reading the count back makes the list wait for the GPU and the page's thread (10-90 ms on the
++        // first list of a new screen, 2-4 ms a framebuffer after). When the CPU knows what the previous buffer holds
++        // (what it uploaded, and what render to RAM read back of the frames drawn into it since), count the pixels
++        // that differ from it here instead, the same count FbReadAnyChangesCS makes.
++        bool countOnGPU = hasCurrentResource;
++        uint32_t modifiedCount = 0;
++#   if defined(__EMSCRIPTEN__)
++        if (hasCurrentResource && previousReadBuffer->uploadedDataValid && (previousReadBuffer->pendingWrites == 0) && (previousReadBuffer->uploadedData.size() >= bufferSize)) {
++            const uint32_t pixelCount = width * height;
++            const uint8_t *previousData = previousReadBuffer->uploadedData.data();
++            switch (siz) {
++            case G_IM_SIZ_32b:
++                modifiedCount = countDifferent<uint32_t>(data, previousData, pixelCount);
++                break;
++            case G_IM_SIZ_16b:
++                modifiedCount = countDifferent<uint16_t>(data, previousData, pixelCount);
++                break;
++            default:
++                modifiedCount = countDifferent<uint8_t>(data, previousData, pixelCount);
++                break;
++            }
+ 
+-        if (hasCurrentResource) {
++            countOnGPU = false;
++        }
++
++        readBuffer.uploadedData.assign(data, data + bufferSize);
++        readBuffer.pendingWrites = 0;
++        readBuffer.uploadedDataValid = true;
++#   endif
++
++        if (countOnGPU) {
+             // Clear the change count resource with a compute shader.
+             worker->commandList->barriers(RenderBarrierStage::COMPUTE, RenderBufferBarrier(changeCountBuffer.get(), RenderBufferAccess::WRITE));
+             worker->commandList->setPipeline(shaderLibrary->fbChangesClear.pipeline.get());
+@@ -207,7 +264,7 @@ namespace RT64 {
+         worker->commandList->dispatch(dispatchX, dispatchY, 1);
+         worker->commandList->barriers(RenderBarrierStage::ALL, afterBarriers, uint32_t(std::size(afterBarriers)));
+ 
+-        if (hasCurrentResource) {
++        if (countOnGPU) {
+             // Copy the modified count resource to the readback.
+             RenderBufferBarrier beforeCopyBarriers[] = {
+                 RenderBufferBarrier(changeCountBuffer.get(), RenderBufferAccess::READ),
+@@ -219,8 +276,7 @@ namespace RT64 {
+         }
+         
+         // Read the modified count by executing and waiting.
+-        uint32_t modifiedCount = 0;
+-        if (hasCurrentResource) {
++        if (countOnGPU) {
+             worker->commandList->end();
+             worker->execute();
+             worker->wait();
+@@ -239,7 +295,7 @@ namespace RT64 {
+             }
+         }
+         // Consider all pixels as modified.
+-        else {
++        else if (!hasCurrentResource) {
+             modifiedCount = width * height;
+         }
+ 
+@@ -334,6 +390,23 @@ namespace RT64 {
+         }
+ 
+         writeBuffer.writeDescSet->setBuffer(writeBuffer.writeDescSet->gOutput, readBuffer->nativeBuffer.get(), bufferSize, readBuffer->nativeBufferWriteView.get());
++        const uint64_t regionBufferOffset = getNativeSize(rowWidth, rowStart, siz);
++        const uint64_t regionBufferSize = getNativeSize(rowWidth, rowEnd - rowStart, siz);
++#   if defined(__EMSCRIPTEN__)
++        // The rows written here reach uploadedData when copyToRAM reads them back. A write that never is (a target
++        // nothing copies to RAM, a late copy the CPU's own writes kept from landing) leaves it pending, so the next
++        // change count of this buffer is the GPU's.
++        if (readBuffer->uploadedDataValid && (readBuffer->uploadedData.size() >= (regionBufferOffset + regionBufferSize))) {
++            readBuffer->pendingWrites++;
++            writeBuffer.uploadedDataBuffer = readBuffer->nativeBuffer.get();
++            writeBuffer.writtenOffset = regionBufferOffset;
++            writeBuffer.writtenSize = regionBufferSize;
++        }
++        else {
++            readBuffer->uploadedDataValid = false;
++            writeBuffer.uploadedDataBuffer = nullptr;
++        }
++#   endif
+ 
+         if (smallerReadBuffer != nullptr) {
+             RenderBufferBarrier copyBarriers[] = {
+@@ -366,9 +439,6 @@ namespace RT64 {
+         };
+ 
+         worker->commandList->barriers(RenderBarrierStage::COPY, copyBarriers, uint32_t(std::size(copyBarriers)));
+-
+-        const uint64_t regionBufferOffset = getNativeSize(rowWidth, rowStart, siz);
+-        const uint64_t regionBufferSize = getNativeSize(rowWidth, rowEnd - rowStart, siz);
+         worker->commandList->copyBufferRegion(writeBuffer.nativeReadbackBuffer->at(regionBufferOffset), readBuffer->nativeBuffer->at(regionBufferOffset), regionBufferSize);
+     }
+ 
+@@ -380,8 +450,41 @@ namespace RT64 {
+         const uint32_t bufferSize = getNativeSize(width, rowEnd - rowStart, siz);
+         RenderRange readRange = { bufferOffset, bufferOffset + bufferSize };
+         uint8_t *readbackData = reinterpret_cast<uint8_t *>(writeBuffer.nativeReadbackBuffer->map(0, &readRange));
++
++        // A lost device's buffer maps to nothing (Application::replaceLostDevice()): RDRAM keeps what it held.
++        if (readbackData == nullptr) {
++            return;
++        }
++
+         memcpy(data, readbackData + bufferOffset, bufferSize);
++#   if defined(__EMSCRIPTEN__)
++        // Rendering to RAM wrote these rows of the read buffer, so they go into what the CPU knows of it. Read back
++        // in part, the buffer holds rows the CPU doesn't know.
++        if (writeBuffer.uploadedDataBuffer != nullptr) {
++            for (ReadBuffer &readBuffer : readBufferHistory) {
++                if (readBuffer.nativeBuffer.get() != writeBuffer.uploadedDataBuffer) {
++                    continue;
++                }
++
++                if (readBuffer.uploadedDataValid && (readBuffer.pendingWrites > 0)) {
++                    if ((bufferOffset == writeBuffer.writtenOffset) && (bufferSize == writeBuffer.writtenSize)) {
++                        memcpy(readBuffer.uploadedData.data() + bufferOffset, readbackData + bufferOffset, bufferSize);
++                        readBuffer.pendingWrites--;
++                    }
++                    else {
++                        readBuffer.uploadedDataValid = false;
++                    }
++                }
++
++                break;
++            }
++        }
++#   endif
+         writeBuffer.nativeReadbackBuffer->unmap();
+         writeBufferHistoryIndex++;
+     }
++
++    bool NativeTarget::isNextCopyToRAMReady() {
++        return (writeBufferHistoryIndex >= writeBufferHistoryCount) || writeBufferHistory[writeBufferHistoryIndex].nativeReadbackBuffer->isMapReady();
++    }
+ };
+\ No newline at end of file
 diff --git a/src/render/rt64_shader_library.cpp b/src/render/rt64_shader_library.cpp
 index a370263..ccb7599 100644
 --- a/src/render/rt64_shader_library.cpp

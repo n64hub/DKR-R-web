@@ -32,6 +32,8 @@
 #include "virtual_pak.hpp"
 #include "runtime_legacy_mods.hpp"
 #include "runtime_code_mods.hpp"
+#include "soundtrack/library.hpp"
+#include "soundtrack/runtime.hpp"
 #include "mods/online_mod_runtime.hpp"
 #include "host_task_lifetime.hpp"
 #include "crash_reports/signal_safe_text.hpp"
@@ -46,8 +48,10 @@
 #include "netplay/session_links/qualification.hpp"
 #include <cwchar>
 #endif
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) || defined(_WIN32)
 #include "graphics_health.hpp"
+#endif
+#if defined(__ANDROID__)
 #include "../android/android_platform.hpp"
 #endif
 #if defined(DKR_IOS)
@@ -59,6 +63,7 @@
 #endif
 #if DKR_RUNTIME_HAS_RT64
 #include "custom_tracks.hpp"
+#include "application_layout.hpp"
 #include "graphics_launch.hpp"
 #include "runtime_enhancements.hpp"
 #include "rt64_renderer.hpp"
@@ -71,6 +76,11 @@
 #include "web_page.hpp"
 #endif
 #include <SDL.h>
+#if defined(_M_X64)
+#include <intrin.h>
+#elif defined(__x86_64__)
+#include <cpuid.h>
+#endif
 #endif
 
 #include "librecomp/game.hpp"
@@ -929,7 +939,29 @@ int DkrMain(int argc, char** argv) {
                      rom_error.c_str());
         return 2;
     }
+#if DKR_RUNTIME_HAS_RT64 && (defined(__x86_64__) || defined(_M_X64))
+    // The generated x86-64 RSP calls the SIMD vector implementation before
+    // there is a game frame. Check its actual CPU requirements before boot.
+#if defined(_M_X64)
+    int features[4]{};
+    __cpuid(features, 1);
+    const bool has_ssse3 = (features[2] & (1 << 9)) != 0;
+#else
+    unsigned eax, ebx, ecx, edx;
+    const bool has_ssse3 = __get_cpuid(1, &eax, &ebx, &ecx, &edx) && (ecx & bit_SSSE3);
+#endif
+    if (!has_ssse3 || SDL_HasSSE41() != SDL_TRUE) {
+        constexpr auto message =
+            "This x64 build requires CPU support for SSSE3 and SSE4.1 to run the Nintendo 64 signal processor.";
+        std::fprintf(stderr, "[boot][cpu] %s\n", message);
+        if (launch.rom_path.empty() &&
+            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "DKR-R CPU compatibility", message, nullptr) == 0)
+            return dkr::runtime::layout::native_graphics_error_shown;
+        return 5;
+    }
+#endif
     std::filesystem::path& rom_path = launch.rom_path;
+    std::filesystem::path launcher_rom_path = rom_path;
     std::shared_ptr<const dkr::mods::PreparedModLaunch> prepared_mods;
     // Resolve an explicitly selected profile root once. Descendant save paths
     // remain subject to the no-link policy; ordinary Android storage aliases
@@ -1073,6 +1105,11 @@ int DkrMain(int argc, char** argv) {
     {
         dkr::runtime::startup_performance::ScopedPhase phase("platform-initialise");
         if (!dkr::runtime::platform::initialise()) {
+#if DKR_RUNTIME_HAS_RT64
+            if (argc == 1 && dkr::runtime::graphics_launch::show_native_warning(
+                                 std::string("The Launcher could not start the display system.\n") + SDL_GetError()))
+                return dkr::runtime::layout::native_graphics_error_shown;
+#endif
             return 4;
         }
     }
@@ -1137,8 +1174,10 @@ int DkrMain(int argc, char** argv) {
     if (window_handle == nullptr) {
 #endif
         std::fprintf(stderr, "[boot][window] failed to create the DKR-R window\n");
+        const bool shown = argc == 1 && dkr::runtime::graphics_launch::show_native_warning(
+                                            std::string("The Launcher could not create a window.\n") + SDL_GetError());
         dkr::runtime::platform::shutdown();
-        return 4;
+        return shown ? dkr::runtime::layout::native_graphics_error_shown : 4;
     }
 #if defined(DKR_EXPERIMENTAL_RACE_TEST)
     if (owned_check) {
@@ -1351,6 +1390,7 @@ int DkrMain(int argc, char** argv) {
             return 0;
         }
         rom_path = startup.rom_path;
+        launcher_rom_path = startup.launcher_rom_path;
         prepared_mods = startup.mods;
         rom_identified = false;
     }
@@ -1391,6 +1431,13 @@ int DkrMain(int argc, char** argv) {
     }
 #endif
 
+    if (!dkr::runtime::rom::supports_online_and_speedrunning(rom_identity.revision) &&
+        (launch.time_trial != time_trial::Mode::None || launch.adventure != time_trial::Adventure::None ||
+         dkr::runtime::netplay::session().active())) {
+        std::fprintf(stderr, "[boot][rom] Select a US v1.0 or US v1.1 ROM for Online or Speedrunning.\n");
+        dkr::runtime::platform::shutdown();
+        return 3;
+    }
     if (!dkr::runtime::RegisterGame(config_directory, rom_identity.revision, rom_error)) {
         std::fprintf(stderr, "[boot][rom] %s\n", rom_error.c_str());
         dkr::runtime::platform::shutdown();
@@ -1468,7 +1515,8 @@ int DkrMain(int argc, char** argv) {
                     return dkr::lobby_stability::bootstrap_audio_worker_allowed();
 #endif
                 return dkr::runtime::netplay::external_side_effects_allowed();
-            }};
+            },
+        .fast_replay_callback = []() { return time_trial::preparing_practice(time_trial::practice_phase()); }};
     const ultramodern::error_handling::callbacks_t error_callbacks{.message_box = MessageBox};
     const ultramodern::threads::callbacks_t thread_callbacks{.get_game_thread_name = GetThreadName};
 
@@ -1540,6 +1588,7 @@ int DkrMain(int argc, char** argv) {
         dkr::runtime::netplay::reset_runtime_state();
         dkr::runtime::rev_a_asset_mutex::reset_statistics();
         dkr::runtime::legacy::begin_session(nullptr);
+        dkr::runtime::soundtrack::end_session();
         dkr::runtime::code_mods::reset();
         dkr::runtime::camera::reset();
         bool selecting_save_owner = false;
@@ -1590,6 +1639,24 @@ int DkrMain(int argc, char** argv) {
                                            online_save.launch_descriptor ? online_save.launch_descriptor->match_id
                                                                          : 0x444B52434F444531ULL,
                                            online_save.active);
+            namespace soundtrack = dkr::runtime::soundtrack;
+            auto soundtrack_mode = soundtrack::SessionMode::Disabled;
+            if (!online_save.active && !time_trial::active() && code_set) {
+                const auto mod = std::ranges::find_if(code_set->ordered, [](const auto& package) {
+                    return package->id == soundtrack::PackageId && package->modules.contains(soundtrack::Capability);
+                });
+                if (mod != code_set->ordered.end()) {
+                    soundtrack_mode = soundtrack::SessionMode::TrackSelect;
+                    if ((*mod)->modules.contains(soundtrack::AdventureCapability)) {
+                        soundtrack_mode = soundtrack::SessionMode::Adventure;
+                        if ((*mod)->modules.contains(soundtrack::HubsCapability))
+                            soundtrack_mode = (*mod)->modules.contains(soundtrack::BossesCapability)
+                                                  ? soundtrack::SessionMode::AdventureBosses
+                                                  : soundtrack::SessionMode::AdventureHubs;
+                    }
+                }
+            }
+            soundtrack::begin_session(config_directory, soundtrack_mode);
             const bool development_code = code_set && std::any_of(code_set->ordered.begin(), code_set->ordered.end(),
                                                                   [](const auto& p) { return p->development; });
             const bool development_session =
@@ -1706,6 +1773,7 @@ int DkrMain(int argc, char** argv) {
                 }
                 dkr::runtime::saves::retire_runtime_save_context();
                 dkr::runtime::legacy::begin_session(nullptr);
+                dkr::runtime::soundtrack::end_session();
                 dkr::runtime::code_mods::reset();
                 dkr::runtime::camera::reset();
                 prepared_mods.reset();
@@ -1715,7 +1783,7 @@ int DkrMain(int argc, char** argv) {
                 dkr::runtime::ui::report_mod_error(std::string("Save protection: ") + error.what());
                 dkr::session_content::end();
                 const auto startup = dkr::runtime::ui::run_startup_screen(
-                    static_cast<SDL_Window*>(dkr::runtime::platform::sdl_window()), rom_path);
+                    static_cast<SDL_Window*>(dkr::runtime::platform::sdl_window()), launcher_rom_path);
                 if (!startup.start_game) {
                     dkr::runtime::platform::shutdown();
                     return startup.lifecycle_request == dkr::runtime::ui::LifecycleRequest::Restart
@@ -1735,6 +1803,7 @@ int DkrMain(int argc, char** argv) {
                     return RelaunchApplication(argc, argv) ? 0 : 6;
                 }
                 rom_path = std::move(next_rom);
+                launcher_rom_path = startup.launcher_rom_path;
                 rom_identity = next_identity;
                 prepared_mods = startup.mods;
                 window_handle = dkr::runtime::platform::prepare_window_for_game();
@@ -1776,8 +1845,10 @@ int DkrMain(int argc, char** argv) {
         std::fprintf(stderr, "[boot] runtime initialized; waiting for first safe VI state\n");
         dkr::runtime::invites::game_running(true);
         std::atomic<bool> runtime_finished{false};
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) || defined(_WIN32)
         dkr::runtime::graphics_health::reset();
+#endif
+#if defined(__ANDROID__)
         dkr::runtime::graphics_health::resource_failure_reporter.store(
             +[](dkr::runtime::graphics_health::Stage stage, std::int32_t result) {
                 char message[192];
@@ -1883,6 +1954,9 @@ int DkrMain(int argc, char** argv) {
         bool startup_wait_reported = false;
 #endif
         bool timeout_requested = false;
+#if defined(_WIN32)
+        std::string graphics_error;
+#endif
         auto next_task_check = runtime_started_at;
         unsigned task_stalls_reported = 0;
         while (!runtime_finished.load(std::memory_order_acquire)) {
@@ -1934,6 +2008,18 @@ int DkrMain(int argc, char** argv) {
                 dkr::runtime::android::report_task_stall(message);
             }
 #endif
+#if defined(_WIN32)
+            if (const auto failure = dkr::runtime::graphics_health::failure.load(); failure && graphics_error.empty()) {
+                char message[192];
+                std::snprintf(message, sizeof(message), "Direct3D 12 stopped at %s (0x%08lX). Try Vulkan in Graphics.",
+                              dkr::runtime::graphics_health::stage_name(
+                                  static_cast<dkr::runtime::graphics_health::Stage>(failure >> 32)),
+                              static_cast<unsigned long>(static_cast<std::uint32_t>(failure)));
+                graphics_error = message;
+                std::fprintf(stderr, "[graphics][runtime] %s\n", message);
+                ultramodern::quit();
+            }
+#endif
 #if DKR_RUNTIME_HAS_RT64
             // The SDL video subsystem and native window were created on this
             // thread. Keep all window/input event pumping here for Windows,
@@ -1956,8 +2042,12 @@ int DkrMain(int argc, char** argv) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         runtime_thread.join();
+#if defined(_WIN32)
+        if (!graphics_error.empty() && !runtime_failure)
+            runtime_failure = std::make_exception_ptr(std::runtime_error(graphics_error));
+#endif
 #if DKR_RUNTIME_HAS_RT64
-        if (time_trial::active() && !time_trial::preparing_ghost())
+        if (time_trial::active() && !time_trial::preparing_ghost() && !time_trial::takeover_pending())
             dkr::runtime::ui::show_run_return_cover(true);
 #endif
         dkr::runtime::modern_camera::reset_session();
@@ -2041,6 +2131,7 @@ int DkrMain(int argc, char** argv) {
                 mod_failure += "; ";
             mod_failure += code_failure;
         }
+        dkr::runtime::soundtrack::end_session();
         dkr::runtime::code_mods::reset();
         dkr::runtime::camera::reset();
         dkr::runtime::legacy::begin_session(nullptr);
@@ -2084,6 +2175,14 @@ int DkrMain(int argc, char** argv) {
             }
         }
         const bool return_from_time_trial = time_trial::active();
+        if (runtime_failure == nullptr && time_trial::takeover_pending()) {
+            std::string practice_error;
+            if (time_trial::advance_takeover(practice_error)) {
+                dkr::session_content::end();
+                continue;
+            }
+            startup_error = std::move(practice_error);
+        }
         if (time_trial::preparing_ghost() && time_trial::advance_ghost()) {
             dkr::session_content::end();
             continue;
@@ -2126,8 +2225,9 @@ int DkrMain(int argc, char** argv) {
                 dkr::runtime::launcher_surface_recovery(owned_failed, return_from_owned,
                                                         !mod_failure.empty() || !save_failure.empty());
             dkr::session_content::end();
-            const auto startup = dkr::runtime::ui::run_startup_screen(
-                static_cast<SDL_Window*>(dkr::runtime::platform::sdl_window()), rom_path, software_launcher_return);
+            const auto startup =
+                dkr::runtime::ui::run_startup_screen(static_cast<SDL_Window*>(dkr::runtime::platform::sdl_window()),
+                                                     launcher_rom_path, software_launcher_return);
             if (!startup.start_game) {
                 dkr::runtime::platform::shutdown();
                 if (startup.lifecycle_request == dkr::runtime::ui::LifecycleRequest::Restart) {
@@ -2152,6 +2252,7 @@ int DkrMain(int argc, char** argv) {
                 return RelaunchApplication(argc, argv) ? 0 : 6;
             }
             rom_path = std::move(next_rom_path);
+            launcher_rom_path = startup.launcher_rom_path;
             prepared_mods = startup.mods;
             rom_identity = next_identity;
             // The return launcher may have replaced the native window. No

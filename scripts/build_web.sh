@@ -74,10 +74,14 @@ step "Patches"
 # (apply.cmake --since), so a later web change reaches the page by itself; one that meets DKR-R's lines stops the
 # build, the file left with conflict markers: then merge it into patches/web/<name>.patch by hand and move
 # web_merged_from to the commit merged from.
-#   rt64: game_frame.cpp, workload_queue.cpp and rt64_state.cpp take both (DKR-R's replay capture skips no frame and
+#   rt64: game_frame.cpp, workload_queue.cpp, rt64_state.cpp, present_queue.cpp and native_target.cpp take both (DKR-R's
+#   present thread holds the shown framebuffers and copies its config before it locks, and its framebuffer uploads and
+#   readbacks are checked, beside the web's pacing and late copies; its replay capture skips no frame and
 #   copies no RDRAM over the target it captures); shader_library.cpp, rt64_raster_params.h, RasterPS.hlsl and
 #   TextureSampler.hlsli keep DKR-R's settings (mip LOD bias, generated mipmaps) on the CPU side, which the page's
 #   shaders don't read: the page has neither (no launcher to set them, and generated mipmaps stay off on WebGPU).
+#   plume: plume_d3d12.cpp and plume_d3d12.h are DKR-R's alone (its pipeline, swap chain and mapping checks meet the
+#   web's lost device there); a page has no Direct3D 12 and builds neither.
 #   N64ModernRuntime: DKR-R's runtime is from before upstream's deprecated mods, which the web patch's context has, so
 #   mods.hpp, mods.cpp and recomp.cpp take DKR-R's with the web's register_precompiled_mod. mesgqueue.cpp takes DKR-R's
 #   alone, so nothing the web changes there later is merged in: the web's change there is the list a blocked external message waits in (ULTRAMODERN_HOLD_BLOCKED_MESSAGES), so
@@ -95,11 +99,12 @@ step "Patches"
 #   That patch is staged at configure time over this file (runtime-recomp/cmake/PerformancePatches.cmake), so it has to
 #   find DKR-R's lines here.
 web_merged_from=7c76f4c66203f1a1193a032aaac78023d0545b0d # its v0.291.0
-rt64_shared="src/hle/rt64_game_frame.cpp src/hle/rt64_state.cpp src/hle/rt64_workload_queue.cpp
+rt64_shared="src/hle/rt64_game_frame.cpp src/hle/rt64_present_queue.cpp src/hle/rt64_state.cpp
+src/hle/rt64_workload_queue.cpp src/render/rt64_native_target.cpp
 src/render/rt64_shader_library.cpp src/shaders/RasterPS.hlsl src/shaders/TextureSampler.hlsli
 src/shared/rt64_raster_params.h"
 web_patches="rt64 extern/rt64 $(echo $rt64_shared)
-plume extern/rt64/src/contrib/plume
+plume extern/rt64/src/contrib/plume - plume_d3d12.cpp plume_d3d12.h
 hlslpp extern/rt64/src/contrib/hlslpp
 N64ModernRuntime extern/n64-modern-runtime librecomp/include/librecomp/mods.hpp librecomp/src/mods.cpp librecomp/src/recomp.cpp librecomp/src/sp.cpp ultramodern/src/events.cpp - ultramodern/src/mesgqueue.cpp librecomp/src/config.cpp
 N64Recomp extern/n64-modern-runtime/N64Recomp"

@@ -1120,6 +1120,13 @@ foreach(config IN ITEMS Debug Release RelWithDebInfo MinSizeRel)
     )
 endforeach()
 
+if(DKR_RUNTIME_BUILD_GENERATED OR DKR_RUNTIME_BUILD_RT64 OR BUILD_TESTING)
+    add_library(DKRLauncherQr STATIC third_party/qrcodegen/qrcodegen.c)
+    target_include_directories(DKRLauncherQr PUBLIC third_party/qrcodegen)
+    set_target_properties(DKRLauncherQr PROPERTIES POSITION_INDEPENDENT_CODE ON)
+endif()
+
+set(DKR_REGIONAL_PAYLOAD_DIR "" CACHE PATH "Prepared Japanese offline CPU payloads")
 if(DKR_RUNTIME_BUILD_GENERATED)
     if(NOT DKR_GENERATED_SOURCE_V80 STREQUAL "")
         set(DKR_V80_SYMBOL_MAP "${CMAKE_BINARY_DIR}/generated/dkr_v80_symbol_map.hpp")
@@ -1133,11 +1140,18 @@ if(DKR_RUNTIME_BUILD_GENERATED)
     # at compile time so protected generated output remains untouched.
     function(dkr_add_recompiled_payload TARGET_NAME REVISION SOURCE_DIR WRAPPER)
         set(FORCE_INCLUDE "${ARGV4}")
-        dkr_stage_magic_code_payload(SOURCE_DIR "${SOURCE_DIR}" "${REVISION}")
+        set(regional FALSE)
+        if(REVISION STREQUAL "jpn.v79" OR REVISION STREQUAL "pal.v80")
+            set(regional TRUE)
+        else()
+            dkr_stage_magic_code_payload(SOURCE_DIR "${SOURCE_DIR}" "${REVISION}")
+        endif()
         file(GLOB_RECURSE GENERATED_C CONFIGURE_DEPENDS "${SOURCE_DIR}/*.c")
         file(GLOB_RECURSE GENERATED_CXX CONFIGURE_DEPENDS "${SOURCE_DIR}/*.cpp")
         set(GENERATED_FILES ${GENERATED_C} ${GENERATED_CXX})
-        dkr_apply_guest_hooks(GENERATED_FILES "${SOURCE_DIR}" "${REVISION}" funcs)
+        if(NOT regional)
+            dkr_apply_guest_hooks(GENERATED_FILES "${SOURCE_DIR}" "${REVISION}" funcs)
+        endif()
         list(LENGTH GENERATED_FILES GENERATED_COUNT)
         if(GENERATED_COUNT EQUAL 0)
             message(FATAL_ERROR "No N64Recomp output was found under ${SOURCE_DIR} for US " "revision ${REVISION}.")
@@ -1165,6 +1179,15 @@ if(DKR_RUNTIME_BUILD_GENERATED)
             "dkr_legacy_character_race_sound"
             "dkr_legacy_character_play_sound"
         )
+        if(regional)
+            # This payload intentionally excludes online and native code-mod dispatch.
+            set(REQUIRED_INPUT_HOOKS
+                dkr_scheduler_keep_host_tasks
+                dkr_modern_camera_restore
+                dkr_resolve_follow_camera
+                dkr_legacy_asset_api
+            )
+        endif()
         foreach(REQUIRED_INPUT_HOOK IN LISTS REQUIRED_INPUT_HOOKS)
             set(REQUIRED_INPUT_HOOK_FOUND FALSE)
             foreach(GENERATED_FILE IN LISTS GENERATED_FILES)
@@ -1240,6 +1263,17 @@ if(DKR_RUNTIME_BUILD_GENERATED)
             "${DKR_V80_SYMBOL_MAP}"
         )
     endif()
+    if(DKR_REGIONAL_PAYLOAD_DIR)
+        include("${CMAKE_CURRENT_LIST_DIR}/cmake/RevisionSymbolMap.cmake")
+        set(payload_dir "${DKR_REGIONAL_PAYLOAD_DIR}/jpn.v79/RecompiledFuncs")
+        set(symbol_map "${CMAKE_BINARY_DIR}/generated/dkr_jpn_v79_symbol_map.hpp")
+        dkr_generate_revision_symbol_map("${payload_dir}" "dkr_jpn_v79_" "${symbol_map}")
+        dkr_add_recompiled_payload(
+            DKRRecompiled_jpn_v79 jpn.v79 "${payload_dir}"
+            "${CMAKE_CURRENT_LIST_DIR}/src/game/game_payload_v80.cpp" "${symbol_map}"
+        )
+        target_compile_definitions(DKRRecompiled_jpn_v79 PRIVATE DKR_PAYLOAD_jpn_v79=1)
+    endif()
 endif()
 
 # DKRPortGameCore holds every game TU and its compile settings. Only the
@@ -1267,6 +1301,9 @@ if(DKR_RUNTIME_BUILD_GENERATED OR DKR_RUNTIME_BUILD_RT64)
         src/game/custom_tracks_hooks.cpp
         # A custom track's MP3/WAV music, played over its silent carrier song.
         src/game/custom_music.cpp
+        src/game/soundtrack/library.cpp
+        src/game/soundtrack/runtime.cpp
+        src/game/mods/magic_codes_menu.cpp
         src/game/custom_music_decode.cpp
         src/game/dkr_save_codec.cpp
         src/game/game_payload.cpp
@@ -1388,6 +1425,7 @@ if(DKR_RUNTIME_BUILD_GENERATED OR DKR_RUNTIME_BUILD_RT64)
         set_source_files_properties(src/ios/apple_store_http.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     endif()
     add_library(DKRPortGameCore OBJECT ${DKR_GAME_SOURCES})
+    target_link_libraries(DKRPortGameCore PRIVATE DKRLauncherQr)
     if(ANDROID OR IOS)
         target_compile_definitions(DKRPortGameCore PRIVATE DKR_MOBILE_STORE_HTTP)
     endif()
@@ -1523,6 +1561,27 @@ if(DKR_RUNTIME_BUILD_GENERATED OR DKR_RUNTIME_BUILD_RT64)
             target_link_libraries(DKRPortGameCore PRIVATE DKRRecompiledFuncsV77)
             target_compile_definitions(DKRPortGameCore PRIVATE DKR_RUNTIME_HAS_V80=0)
         endif()
+        if(DKR_REGIONAL_PAYLOAD_DIR)
+            target_link_libraries(DKRPortGameCore PRIVATE DKRRecompiled_jpn_v79)
+            target_compile_definitions(DKRPortGameCore PRIVATE DKR_HAS_REGIONAL_PAYLOADS=1)
+            target_include_directories(DKRPortGameCore PRIVATE "${CMAKE_BINARY_DIR}/generated/regional-symbols")
+            # Bind the regional allocator table in the native host adapter.
+            # The same pinned source in the owned engine keeps its US mapping.
+            set(regional_adapter "${CMAKE_CURRENT_LIST_DIR}/src/game/regional_memory_adapter.hpp")
+            if(MSVC)
+                set_property(
+                    SOURCE src/game/runtime_legacy_mods.cpp
+                    APPEND
+                    PROPERTY COMPILE_OPTIONS "/FI${regional_adapter}"
+                )
+            else()
+                set_property(
+                    SOURCE src/game/runtime_legacy_mods.cpp
+                    APPEND
+                    PROPERTY COMPILE_OPTIONS -include "${regional_adapter}"
+                )
+            endif()
+        endif()
     endif()
     target_link_libraries(DKRPortGameCore PRIVATE ultramodern librecomp)
     target_link_libraries(DKRPortGameCore PRIVATE DKRNetplayCore)
@@ -1565,7 +1624,7 @@ if(DKR_RUNTIME_BUILD_GENERATED OR DKR_RUNTIME_BUILD_RT64)
                 DKRPortGameCore
                 PRIVATE "${DKR_RT64_SOURCE}/src/contrib/mupen64plus-win32-deps/SDL2-2.26.3/include"
             )
-            target_link_libraries(DKRPortGameCore PRIVATE SDL2)
+            target_link_libraries(DKRPortGameCore PRIVATE SDL2 setupapi)
             if(TARGET DKRPortGame)
                 target_link_directories(
                     DKRPortGame
@@ -3362,6 +3421,20 @@ if(BUILD_TESTING)
     )
     add_test(NAME DKRCustomMusicDecode COMMAND DKRCustomMusicDecodeTests)
 
+    add_executable(
+        DKRSoundtrackTests
+        tests/soundtrack_tests.cpp
+        src/game/soundtrack/library.cpp
+        src/game/custom_music_decode.cpp
+        src/game/mods/legacy_mod_process.cpp
+    )
+    target_include_directories(
+        DKRSoundtrackTests
+        PRIVATE src/game third_party/dr_libs "${DKR_LIBDATACHANNEL_SOURCE}/deps/json/include"
+    )
+    target_link_libraries(DKRSoundtrackTests PRIVATE Threads::Threads)
+    add_test(NAME DKRSoundtrack COMMAND DKRSoundtrackTests)
+
     add_executable(DKRCustomMusicSequenceTests tests/custom_music_sequence_tests.cpp src/game/custom_music_sequence.cpp)
     add_executable(DKRAudioEventQueueTests tests/audio_event_queue_tests.cpp)
     target_include_directories(DKRAudioEventQueueTests PRIVATE src/game "${DKR_RECOMP_SOURCE}/include")
@@ -3480,6 +3553,32 @@ if(BUILD_TESTING)
     add_executable(DKRLauncherRenderPolicyTests tests/launcher_render_policy_tests.cpp)
     target_include_directories(DKRLauncherRenderPolicyTests PRIVATE src/game)
     add_test(NAME DKRLauncherRenderPolicy COMMAND DKRLauncherRenderPolicyTests)
+    if(DKR_RUNTIME_BUILD_RT64 AND TARGET rt64 AND NOT ANDROID AND NOT IOS)
+        add_executable(DKRGraphicsLaunchTests tests/graphics_launch_tests.cpp src/game/graphics_launch.cpp)
+        target_include_directories(DKRGraphicsLaunchTests PRIVATE src/game)
+        target_link_libraries(DKRGraphicsLaunchTests PRIVATE ultramodern librecomp DKRUpdateInstall)
+        if(WIN32)
+            target_compile_definitions(DKRGraphicsLaunchTests PRIVATE NOMINMAX)
+            target_include_directories(
+                DKRGraphicsLaunchTests
+                PRIVATE "${DKR_RT64_SOURCE}/src/contrib/mupen64plus-win32-deps/SDL2-2.26.3/include"
+            )
+            target_link_libraries(DKRGraphicsLaunchTests PRIVATE SDL2 setupapi)
+            add_custom_command(
+                TARGET DKRGraphicsLaunchTests
+                POST_BUILD
+                COMMAND
+                    "${CMAKE_COMMAND}" -E copy_if_different
+                    "${DKR_RT64_SOURCE}/src/contrib/mupen64plus-win32-deps/SDL2-2.26.3/lib/x64/SDL2.dll"
+                    "$<TARGET_FILE_DIR:DKRGraphicsLaunchTests>/SDL2.dll"
+            )
+        else()
+            target_include_directories(DKRGraphicsLaunchTests PRIVATE ${SDL2_INCLUDE_DIRS})
+            target_link_libraries(DKRGraphicsLaunchTests PRIVATE ${SDL2_LIBRARIES})
+        endif()
+        add_test(NAME DKRGraphicsLaunch COMMAND DKRGraphicsLaunchTests)
+    endif()
+
     if(DKR_RUNTIME_BUILD_RT64 AND TARGET rt64)
         add_executable(
             DKRLauncherSoftwarePixelsTests
@@ -3648,6 +3747,11 @@ if(BUILD_TESTING)
     target_include_directories(DKRProfileBridgeTests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/src/game")
     target_link_libraries(DKRProfileBridgeTests PRIVATE DKRNetplayCore)
     add_test(NAME DKRProfileBridge COMMAND DKRProfileBridgeTests)
+
+    add_executable(DKRLauncherSignInTests tests/launcher_sign_in_tests.cpp)
+    target_include_directories(DKRLauncherSignInTests PRIVATE src/game)
+    target_link_libraries(DKRLauncherSignInTests PRIVATE DKRLauncherQr)
+    add_test(NAME DKRLauncherSignIn COMMAND DKRLauncherSignInTests)
     set_tests_properties(DKRProfileBridge PROPERTIES TIMEOUT 30)
 
     # The self-test autopilot's steering maths, driven around synthetic tracks.
